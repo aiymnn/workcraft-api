@@ -137,7 +137,6 @@ function drawBrandHeader(
   if (mark) {
     doc.image(mark, PAGE_MARGIN, 18, {
       fit: [168, 72],
-      align: "left",
       valign: "center",
     });
   } else {
