@@ -6,14 +6,70 @@
       "idx": 0,
       "version": "5",
       "when": 1789800915710,
-      "tag": "0000_milky_justin_hammer",
+      "tag": "0000_init_users",
       "breakpoints": true
     },
     {
       "idx": 1,
       "version": "5",
       "when": 1789801435392,
-      "tag": "0001_dashing_aaron_stack",
+      "tag": "0001_add_rbac",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1789837647887,
+      "tag": "0002_studio_ops_domain",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "5",
+      "when": 1789892738966,
+      "tag": "0003_quote_public_convert",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1789894815231,
+      "tag": "0004_chip_webhook_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1789908863926,
+      "tag": "0005_email_change_tokens",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1789910619040,
+      "tag": "0006_equipment_assets",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "5",
+      "when": 1790176848778,
+      "tag": "0007_job_detail_addons",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "5",
+      "when": 1790354062222,
+      "tag": "0008_quotation_lead_source",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "5",
+      "when": 1796432714244,
+      "tag": "0009_ops_gaps_invoice_crew_equipment_google",
       "breakpoints": true
     }
   ]
