@@ -8,6 +8,7 @@ import {
   createInvoiceSchema,
   createOtherIncomeSchema,
   createPaymentSchema,
+  driveReceiptUploadSchema,
   invoiceSendEmailSchema,
   invoiceShareMessageSchema,
   updateExpenseSchema,
@@ -30,16 +31,19 @@ import {
   getInvoicePdfController,
   getPaymentController,
   getTaxExportController,
+  listCrewOwedController,
   listDrawingsController,
   listExpensesController,
   listInvoicesController,
   listOtherIncomeController,
   listPaymentsController,
+  markCrewPayoutPaidController,
   sendInvoiceEmailController,
   shareInvoiceMessageController,
   updateExpenseController,
   updateInvoiceController,
   updatePaymentController,
+  uploadDriveReceiptController,
 } from "../controllers/money.controller.js";
 
 const router = Router();
@@ -50,6 +54,23 @@ router.get(
   "/tax-export",
   requirePermission("money.view"),
   getTaxExportController,
+);
+
+router.get(
+  "/crew-owed",
+  requirePermission("money.view"),
+  listCrewOwedController,
+);
+router.post(
+  "/crew-payouts/:sessionCrewId/pay",
+  requirePermission("money.update"),
+  markCrewPayoutPaidController,
+);
+router.post(
+  "/drive-receipt",
+  requirePermission("money.create"),
+  validateBody(driveReceiptUploadSchema),
+  uploadDriveReceiptController,
 );
 
 router.get("/invoices", requirePermission("money.view"), listInvoicesController);

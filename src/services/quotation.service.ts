@@ -24,6 +24,13 @@ import {
   quotations,
 } from "../db/schema/quotations.js";
 import { formatJobNumber, getJob } from "./job.service.js";
+import {
+  createInvoiceInTx,
+  findInvoiceIdForJob,
+  getInvoice,
+  type MilestoneInput,
+} from "./money.service.js";
+import { createJobActivity } from "./job-activity.service.js";
 
 export class QuotationServiceError extends Error {
   constructor(
@@ -830,26 +837,119 @@ function isDuplicateQuotationJob(error: unknown) {
   );
 }
 
+function addDueUnits(
+  base: Date,
+  n: number,
+  unit: "DAYS" | "WEEKS" | "MONTHS",
+  direction: 1 | -1,
+) {
+  const next = new Date(base);
+  const amount = Math.abs(n) * direction;
+  if (unit === "DAYS") next.setDate(next.getDate() + amount);
+  else if (unit === "WEEKS") next.setDate(next.getDate() + amount * 7);
+  else next.setMonth(next.getMonth() + amount);
+  return next;
+}
+
+function dueDateForPaymentRow(
+  row: {
+    dueN: number;
+    dueUnit: "DAYS" | "WEEKS" | "MONTHS";
+    dueAnchor: "TODAY" | "BEFORE_SHOOT" | "AFTER_SHOOT";
+  },
+  shootStart: Date | null,
+): Date {
+  const n = row.dueN ?? 0;
+  if (row.dueAnchor === "BEFORE_SHOOT") {
+    const base = shootStart ?? new Date();
+    return addDueUnits(base, n, row.dueUnit, -1);
+  }
+  if (row.dueAnchor === "AFTER_SHOOT") {
+    const base = shootStart ?? new Date();
+    return addDueUnits(base, n, row.dueUnit, 1);
+  }
+  return addDueUnits(new Date(), n, row.dueUnit, 1);
+}
+
+/** Map quote payment schedule → invoice milestones (amounts sum to total). */
+export function buildInvoiceMilestonesFromQuote(input: {
+  paymentRows: Array<{
+    label: string;
+    type: "FIXED" | "PCT_TOTAL" | "PCT_REMAINING";
+    value: string | number;
+    dueN: number;
+    dueUnit: "DAYS" | "WEEKS" | "MONTHS";
+    dueAnchor: "TODAY" | "BEFORE_SHOOT" | "AFTER_SHOOT";
+    sortOrder?: number | null;
+  }>;
+  totalAmount: string | number | null | undefined;
+  shootStart: Date | null;
+}): MilestoneInput[] {
+  const total = Math.round(moneyToNumber(String(input.totalAmount ?? 0)) * 100) / 100;
+  const rows = [...input.paymentRows].sort(
+    (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0),
+  );
+
+  if (rows.length === 0) {
+    return [
+      {
+        label: "Full payment",
+        amount: total.toFixed(2),
+        dueDate: (input.shootStart ?? new Date()).toISOString(),
+        sortOrder: 0,
+      },
+    ];
+  }
+
+  let remaining = total;
+  const amounts: number[] = [];
+  for (const row of rows) {
+    const value = moneyToNumber(String(row.value));
+    let amount = 0;
+    if (row.type === "FIXED") amount = value;
+    else if (row.type === "PCT_TOTAL") amount = (total * value) / 100;
+    else amount = (remaining * value) / 100;
+    amount = Math.round(amount * 100) / 100;
+    amounts.push(amount);
+    remaining = Math.round((remaining - amount) * 100) / 100;
+  }
+
+  if (amounts.length > 0) {
+    const exceptLast = amounts.slice(0, -1).reduce((sum, n) => sum + n, 0);
+    amounts[amounts.length - 1] =
+      Math.round((total - exceptLast) * 100) / 100;
+  }
+
+  return rows.map((row, index) => ({
+    label: row.label.trim() || `Payment ${index + 1}`,
+    amount: amounts[index]!.toFixed(2),
+    dueDate: dueDateForPaymentRow(row, input.shootStart).toISOString(),
+    sortOrder: row.sortOrder ?? index,
+  }));
+}
+
 async function loadConvertResult(
   studioId: number,
   jobId: number,
   quotationId: number,
   created: boolean,
 ) {
-  const [job, quotation] = await Promise.all([
+  const invoiceId = await findInvoiceIdForJob(studioId, jobId);
+  const [job, quotation, invoice] = await Promise.all([
     getJob(studioId, jobId),
     getQuotation(studioId, quotationId),
+    invoiceId != null ? getInvoice(studioId, invoiceId) : Promise.resolve(null),
   ]);
   if (!job || !quotation) {
     throw new QuotationServiceError("Failed to load converted job.", 500);
   }
-  return { created, job, quotation };
+  return { created, job, quotation, invoice };
 }
 
 /**
- * Turn an accepted quote into a CONFIRMED job. Idempotent: the unique index on
- * `jobs.quotation_id` keeps one job per quotation, and a second call returns the
- * job that already exists.
+ * Turn an accepted quote into a CONFIRMED job (+ DRAFT invoice). Idempotent: the
+ * unique index on `jobs.quotation_id` keeps one job per quotation; a second call
+ * returns the existing job/invoice without creating another invoice.
  */
 export async function convertQuotationToJob(
   studioId: number,
@@ -888,6 +988,17 @@ export async function convertQuotationToJob(
     quote.sessions,
     input.sessionOverrides ?? [],
   );
+  const shootStart =
+    plannedSessions
+      .map((session) => session.startsAt)
+      .filter((value): value is Date => value instanceof Date)
+      .sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
+
+  const milestones = buildInvoiceMilestonesFromQuote({
+    paymentRows: quote.paymentRows,
+    totalAmount: quote.totalAmount,
+    shootStart,
+  });
 
   let jobId: number;
   try {
@@ -926,6 +1037,18 @@ export async function convertQuotationToJob(
         );
       }
 
+      await createInvoiceInTx(
+        studioId,
+        {
+          jobId: newJobId,
+          quotationId: quote.id,
+          status: "DRAFT",
+          notes: quote.notes,
+          milestones,
+        },
+        tx,
+      );
+
       if (quote.status !== "ACCEPTED") {
         await tx
           .update(quotations)
@@ -949,6 +1072,19 @@ export async function convertQuotationToJob(
       }
     }
     throw error;
+  }
+
+  try {
+    const invoiceId = await findInvoiceIdForJob(studioId, jobId);
+    await createJobActivity(studioId, jobId, {
+      channel: "NOTE",
+      kind: "CONVERT_INVOICE",
+      subject: "Invoice created on convert",
+      summary: `Draft invoice created from quotation ${quote.number ?? quote.id}.`,
+      invoiceId,
+    });
+  } catch {
+    // Activity is best-effort; convert already succeeded.
   }
 
   return loadConvertResult(studioId, jobId, id, true);

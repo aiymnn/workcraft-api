@@ -24,6 +24,22 @@ export const sessionCrewSchema = z
     studioMemberId: z.number().int().positive().optional().nullable(),
     crewContactId: z.number().int().positive().optional().nullable(),
     crewRoleItemId: z.number().int().positive().optional().nullable(),
+    feeAmount: z
+      .union([z.string(), z.number(), z.null()])
+      .optional()
+      .nullable()
+      .refine(
+        (value) =>
+          value === undefined ||
+          value === null ||
+          value === "" ||
+          (Number.isFinite(Number(value)) && Number(value) >= 0),
+        { message: "Fee must be a non-negative number." },
+      )
+      .transform((value) => {
+        if (value === undefined || value === null || value === "") return null;
+        return Number(value).toFixed(2);
+      }),
   })
   .refine(
     (row) => row.studioMemberId != null || row.crewContactId != null,

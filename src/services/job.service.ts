@@ -40,6 +40,7 @@ type CrewInput = {
   studioMemberId?: number | null;
   crewContactId?: number | null;
   crewRoleItemId?: number | null;
+  feeAmount?: string | null;
 };
 
 type SessionInput = {
@@ -184,6 +185,9 @@ async function insertSessions(
           studioMemberId: row.studioMemberId ?? null,
           crewContactId: row.crewContactId ?? null,
           crewRoleItemId: row.crewRoleItemId ?? null,
+          feeAmount: row.feeAmount ?? null,
+          paidAt: null,
+          expenseId: null,
         })),
       );
     }

@@ -1,4 +1,5 @@
 import {
+  type AnyMySqlColumn,
   boolean,
   decimal,
   int,
@@ -9,6 +10,7 @@ import {
   varchar,
 } from "drizzle-orm/mysql-core";
 import { jobs } from "./jobs.js";
+import { quotations } from "./quotations.js";
 import { studios } from "./studios.js";
 
 export const invoices = mysqlTable("invoices", {
@@ -21,6 +23,12 @@ export const invoices = mysqlTable("invoices", {
   jobId: int("job_id")
     .notNull()
     .references(() => jobs.id, { onDelete: "cascade" }),
+
+  /** Source quotation when auto-created on convert (traceability / idempotency). */
+  quotationId: int("quotation_id").references(
+    (): AnyMySqlColumn => quotations.id,
+    { onDelete: "set null" },
+  ),
 
   number: varchar("number", { length: 64 }),
 

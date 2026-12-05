@@ -268,10 +268,11 @@ export async function sendInvoiceEmail(
     ...(attachments !== undefined ? { attachments } : {}),
   });
 
-  const status =
-    input.markSent === true
-      ? await markInvoiceSent(studioId, context)
-      : context.invoice.status;
+  // Successful send marks SENT unless the caller explicitly opts out.
+  const shouldMarkSent = input.markSent !== false;
+  const status = shouldMarkSent
+    ? await markInvoiceSent(studioId, context)
+    : context.invoice.status;
 
   await createJobActivity(studioId, context.job.id, {
     channel: "EMAIL",

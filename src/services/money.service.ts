@@ -6,13 +6,19 @@ import {
   eq,
   gte,
   inArray,
+  isNull,
   lt,
   sql,
   type SQL,
 } from "drizzle-orm";
 import { db } from "../db/database.js";
 import { studios } from "../db/schema/studios.js";
-import { jobs } from "../db/schema/jobs.js";
+import { clients } from "../db/schema/clients.js";
+import { crewContacts } from "../db/schema/crew_contacts.js";
+import { jobs, jobSessions, sessionCrew } from "../db/schema/jobs.js";
+import { optionItems, optionLists } from "../db/schema/option_lists.js";
+import { studioMembers } from "../db/schema/studio_members.js";
+import { users } from "../db/schema/users.js";
 import {
   expenses,
   invoiceMilestones,
@@ -34,7 +40,7 @@ export class MoneyServiceError extends Error {
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-type MilestoneInput = {
+export type MilestoneInput = {
   label: string;
   amount: string;
   dueDate?: string | null;
@@ -194,10 +200,39 @@ export async function getInvoice(studioId: number, id: number) {
   return { ...invoice, milestones: milestones.get(invoice.id) ?? [] };
 }
 
+/** Insert invoice + milestones inside an existing transaction (e.g. quote convert). */
+export async function createInvoiceInTx(
+  studioId: number,
+  input: {
+    jobId: number;
+    quotationId?: number | null;
+    status?: "DRAFT" | "SENT" | "PAID" | "VOID";
+    notes?: string | null;
+    templateId?: string;
+    milestones?: MilestoneInput[];
+  },
+  tx: Tx,
+) {
+  const allocated = await allocateInvoiceNumber(studioId, tx);
+  const result = await tx.insert(invoices).values({
+    studioId,
+    jobId: input.jobId,
+    quotationId: input.quotationId ?? null,
+    number: allocated.number,
+    status: input.status ?? "DRAFT",
+    notes: emptyToNull(input.notes),
+    templateId: input.templateId ?? allocated.templateId,
+  });
+  const id = result[0].insertId;
+  await replaceMilestones(id, input.milestones ?? [], tx);
+  return id;
+}
+
 export async function createInvoice(
   studioId: number,
   input: {
     jobId: number;
+    quotationId?: number | null;
     status?: "DRAFT" | "SENT" | "PAID" | "VOID";
     notes?: string | null;
     templateId?: string;
@@ -206,24 +241,23 @@ export async function createInvoice(
 ) {
   await assertJobInStudio(studioId, input.jobId);
 
-  const invoiceId = await db.transaction(async (tx) => {
-    const allocated = await allocateInvoiceNumber(studioId, tx);
-    const result = await tx.insert(invoices).values({
-      studioId,
-      jobId: input.jobId,
-      number: allocated.number,
-      status: input.status ?? "DRAFT",
-      notes: emptyToNull(input.notes),
-      templateId: input.templateId ?? allocated.templateId,
-    });
-    const id = result[0].insertId;
-    await replaceMilestones(id, input.milestones ?? [], tx);
-    return id;
-  });
+  const invoiceId = await db.transaction(async (tx) =>
+    createInvoiceInTx(studioId, input, tx),
+  );
 
   const created = await getInvoice(studioId, invoiceId);
   if (!created) throw new MoneyServiceError("Failed to create invoice.", 500);
   return created;
+}
+
+export async function findInvoiceIdForJob(studioId: number, jobId: number) {
+  const rows = await db
+    .select({ id: invoices.id })
+    .from(invoices)
+    .where(and(eq(invoices.studioId, studioId), eq(invoices.jobId, jobId)))
+    .orderBy(asc(invoices.id))
+    .limit(1);
+  return rows[0]?.id ?? null;
 }
 
 export async function updateInvoice(
@@ -820,4 +854,160 @@ export async function buildTaxExportCsv(studioId: number, year: number) {
     csv,
     filename: `workcraft-tax-books-${year}.csv`,
   };
+}
+
+/* ── Crew payouts / owed ──────────────────────────────────── */
+
+async function resolveCrewPayoutCategoryId(studioId: number, tx: Tx) {
+  const rows = await tx
+    .select({ id: optionItems.id, label: optionItems.label })
+    .from(optionItems)
+    .innerJoin(optionLists, eq(optionItems.listId, optionLists.id))
+    .where(
+      and(
+        eq(optionLists.studioId, studioId),
+        eq(optionLists.key, "EXPENSE_CAT"),
+        isNull(optionItems.retiredAt),
+      ),
+    );
+  const match = rows.find((row) =>
+    /crew\s*payout/i.test(row.label),
+  );
+  return match?.id ?? null;
+}
+
+export async function listCrewOwed(studioId: number) {
+  const rows = await db
+    .select({
+      id: sessionCrew.id,
+      feeAmount: sessionCrew.feeAmount,
+      paidAt: sessionCrew.paidAt,
+      crewRoleItemId: sessionCrew.crewRoleItemId,
+      studioMemberId: sessionCrew.studioMemberId,
+      crewContactId: sessionCrew.crewContactId,
+      sessionId: jobSessions.id,
+      sessionLabel: jobSessions.label,
+      sessionStartsAt: jobSessions.startsAt,
+      jobId: jobs.id,
+      jobNumber: jobs.number,
+      clientName: clients.name,
+      memberName: users.name,
+      contactName: crewContacts.name,
+      roleLabel: optionItems.label,
+    })
+    .from(sessionCrew)
+    .innerJoin(jobSessions, eq(sessionCrew.sessionId, jobSessions.id))
+    .innerJoin(jobs, eq(jobSessions.jobId, jobs.id))
+    .innerJoin(clients, eq(jobs.clientId, clients.id))
+    .leftJoin(studioMembers, eq(sessionCrew.studioMemberId, studioMembers.id))
+    .leftJoin(users, eq(studioMembers.userId, users.id))
+    .leftJoin(crewContacts, eq(sessionCrew.crewContactId, crewContacts.id))
+    .leftJoin(optionItems, eq(sessionCrew.crewRoleItemId, optionItems.id))
+    .where(
+      and(
+        eq(jobs.studioId, studioId),
+        isNull(sessionCrew.paidAt),
+        sql`${sessionCrew.feeAmount} is not null`,
+        sql`cast(${sessionCrew.feeAmount} as decimal(12,2)) > 0`,
+      ),
+    )
+    .orderBy(asc(jobSessions.startsAt), asc(sessionCrew.id));
+
+  const items = rows.map((row) => ({
+    id: row.id,
+    sessionCrewId: row.id,
+    name: row.memberName ?? row.contactName ?? "Crew",
+    role: row.roleLabel ?? "crew",
+    jobId: row.jobId,
+    jobName: row.clientName || row.jobNumber || `Job ${row.jobId}`,
+    sessionLabel:
+      row.sessionLabel ||
+      (row.sessionStartsAt
+        ? row.sessionStartsAt.toISOString().slice(0, 10)
+        : "Session"),
+    amount: row.feeAmount ?? "0.00",
+    sessionStartsAt: row.sessionStartsAt,
+  }));
+
+  const total = items.reduce((sum, row) => sum + Number(row.amount || 0), 0);
+
+  return {
+    items,
+    total: total.toFixed(2),
+    count: items.length,
+  };
+}
+
+export async function markCrewPayoutPaid(
+  studioId: number,
+  sessionCrewId: number,
+) {
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select({
+        id: sessionCrew.id,
+        feeAmount: sessionCrew.feeAmount,
+        paidAt: sessionCrew.paidAt,
+        expenseId: sessionCrew.expenseId,
+        studioMemberId: sessionCrew.studioMemberId,
+        crewContactId: sessionCrew.crewContactId,
+        jobId: jobs.id,
+        clientName: clients.name,
+        memberName: users.name,
+        contactName: crewContacts.name,
+      })
+      .from(sessionCrew)
+      .innerJoin(jobSessions, eq(sessionCrew.sessionId, jobSessions.id))
+      .innerJoin(jobs, eq(jobSessions.jobId, jobs.id))
+      .innerJoin(clients, eq(jobs.clientId, clients.id))
+      .leftJoin(studioMembers, eq(sessionCrew.studioMemberId, studioMembers.id))
+      .leftJoin(users, eq(studioMembers.userId, users.id))
+      .leftJoin(crewContacts, eq(sessionCrew.crewContactId, crewContacts.id))
+      .where(
+        and(eq(sessionCrew.id, sessionCrewId), eq(jobs.studioId, studioId)),
+      )
+      .limit(1);
+
+    const row = rows[0];
+    if (!row) {
+      throw new MoneyServiceError("Crew assignment not found.", 404);
+    }
+    if (row.paidAt) {
+      throw new MoneyServiceError("This crew payout is already marked paid.", 409);
+    }
+    const amount = Number(row.feeAmount ?? 0);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new MoneyServiceError(
+        "Set a fee amount on the crew assignment before marking paid.",
+        400,
+      );
+    }
+
+    const categoryItemId = await resolveCrewPayoutCategoryId(studioId, tx);
+    const personName = row.memberName ?? row.contactName ?? "Crew";
+    const expenseResult = await tx.insert(expenses).values({
+      studioId,
+      jobId: row.jobId,
+      amount: amount.toFixed(2),
+      categoryItemId,
+      taxBucket: "CLAIMABLE",
+      spentAt: new Date(),
+      notes: `Crew payout — ${personName} (${row.clientName})`,
+    });
+    const expenseId = expenseResult[0].insertId;
+    const paidAt = new Date();
+
+    await tx
+      .update(sessionCrew)
+      .set({ paidAt, expenseId })
+      .where(eq(sessionCrew.id, sessionCrewId));
+
+    return {
+      sessionCrewId,
+      paidAt,
+      expenseId,
+      amount: amount.toFixed(2),
+      jobId: row.jobId,
+    };
+  });
 }

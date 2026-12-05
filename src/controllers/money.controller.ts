@@ -16,15 +16,20 @@ import {
   getExpense,
   getInvoice,
   getPayment,
+  listCrewOwed,
   listDrawings,
   listExpenses,
   listInvoices,
   listOtherIncome,
   listPayments,
+  markCrewPayoutPaid,
   updateExpense,
   updateInvoice,
   updatePayment,
 } from "../services/money.service.js";
+import { uploadExpenseReceiptToDrive } from "../services/google-sync.service.js";
+import { GoogleOauthError } from "../lib/google-oauth.js";
+import { AccountServiceError } from "../services/account.service.js";
 import {
   buildInvoiceShareMessage,
   getInvoicePdf,
@@ -62,7 +67,12 @@ function parseId(value: unknown): number | null {
 }
 
 function handleError(error: unknown, res: Response, fallback: string) {
-  if (error instanceof MoneyServiceError || error instanceof MailerError) {
+  if (
+    error instanceof MoneyServiceError ||
+    error instanceof MailerError ||
+    error instanceof GoogleOauthError ||
+    error instanceof AccountServiceError
+  ) {
     return res.status(error.statusCode).json({
       status: "error",
       message: error.message,
@@ -498,5 +508,91 @@ export async function getTaxExportController(req: AuthenticatedRequest, res: Res
     return res.status(200).send(file.csv);
   } catch (error) {
     return handleError(error, res, "Unable to build the tax export.");
+  }
+}
+
+export async function listCrewOwedController(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    const studioId = requireStudioId(req, res);
+    if (studioId === null) return;
+    const data = await listCrewOwed(studioId);
+    return res.status(200).json({ status: "success", data });
+  } catch (error) {
+    return handleError(error, res, "Unable to list crew owed.");
+  }
+}
+
+export async function uploadDriveReceiptController(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    if (!req.userId) {
+      return res.status(401).json({
+        status: "error",
+        message: "Authentication required.",
+      });
+    }
+    const studioId = requireStudioId(req, res);
+    if (studioId === null) return;
+
+    const contentBase64 = String(req.body.contentBase64 ?? "").replace(
+      /^data:[^;]+;base64,/,
+      "",
+    );
+    const bytes = Buffer.from(contentBase64, "base64");
+    if (bytes.length === 0) {
+      return res.status(400).json({
+        status: "error",
+        message: "Receipt file is empty.",
+      });
+    }
+    if (bytes.length > 5_000_000) {
+      return res.status(400).json({
+        status: "error",
+        message: "Receipt file is too large (max 5 MB).",
+      });
+    }
+
+    const uploaded = await uploadExpenseReceiptToDrive({
+      userId: req.userId,
+      filename: String(req.body.filename ?? "receipt"),
+      mimeType: String(req.body.mimeType ?? "application/octet-stream"),
+      bytes,
+    });
+
+    return res.status(201).json({
+      status: "success",
+      data: {
+        url: uploaded.url,
+        fileId: uploaded.fileId,
+      },
+    });
+  } catch (error) {
+    return handleError(error, res, "Unable to upload receipt to Google Drive.");
+  }
+}
+
+export async function markCrewPayoutPaidController(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    const studioId = requireStudioId(req, res);
+    if (studioId === null) return;
+    const id = parseId(req.params.sessionCrewId);
+    if (id === null) {
+      return res.status(400).json({
+        status: "error",
+        message: "Invalid session crew id.",
+      });
+    }
+    const result = await markCrewPayoutPaid(studioId, id);
+    return res.status(200).json({ status: "success", data: result });
+  } catch (error) {
+    return handleError(error, res, "Unable to mark crew payout paid.");
   }
 }

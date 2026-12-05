@@ -311,6 +311,11 @@ describe("Slice 1 studio APIs", () => {
     expect(convert.body.data.job.quotationId).toBe(quoteId);
     expect(convert.body.data.job.sessions).toHaveLength(1);
     expect(convert.body.data.job.contracts[0].status).toBe("DRAFT");
+    expect(convert.body.data.invoice).toMatchObject({
+      status: "DRAFT",
+      number: expect.any(String),
+    });
+    expect(convert.body.data.invoice.milestones?.length ?? 1).toBeGreaterThan(0);
 
     const jobId = convert.body.data.job.id as number;
     await request(app).delete(`/api/jobs/${jobId}`).set(auth);
@@ -358,6 +363,16 @@ describe("Slice 1 studio APIs", () => {
     // Undated quote session falls back to a default start so it lands on the calendar.
     expect(convert.body.data.job.sessions[0].startsAt).toBeTruthy();
     expect(convert.body.data.job.sessions[0].label).toBe("Reception");
+    expect(convert.body.data.invoice).toMatchObject({
+      status: "DRAFT",
+      number: expect.any(String),
+    });
+    const invoiceId = convert.body.data.invoice.id as number;
+    expect(convert.body.data.invoice.milestones).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ amount: "900.00" }),
+      ]),
+    );
 
     const jobId = convert.body.data.job.id as number;
 
@@ -367,6 +382,7 @@ describe("Slice 1 studio APIs", () => {
       .send({});
     expect(secondConvert.status).toBe(200);
     expect(secondConvert.body.data.job.id).toBe(jobId);
+    expect(secondConvert.body.data.invoice.id).toBe(invoiceId);
 
     const list = await request(app)
       .get("/api/quotations")

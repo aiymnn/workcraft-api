@@ -338,6 +338,16 @@ export async function convertQuotationController(
         ? { sessionOverrides: req.body.sessionOverrides }
         : {}),
     });
+    if (created && req.userId && data.job?.id) {
+      void import("../services/google-sync.service.js").then(
+        ({ syncJobSessionsToCalendarBestEffort }) =>
+          syncJobSessionsToCalendarBestEffort(
+            req.userId!,
+            studioId,
+            data.job.id,
+          ),
+      );
+    }
     return res.status(created ? 201 : 200).json({ status: "success", data });
   } catch (error) {
     return handleError(error, res, "Unable to convert quotation to job.");

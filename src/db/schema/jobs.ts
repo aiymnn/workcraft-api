@@ -1,6 +1,7 @@
 import {
   type AnyMySqlColumn,
   boolean,
+  decimal,
   int,
   mysqlEnum,
   mysqlTable,
@@ -71,6 +72,9 @@ export const jobSessions = mysqlTable("job_sessions", {
 
   venue: varchar("venue", { length: 255 }),
 
+  /** Google Calendar event id when synced for a connected admin. */
+  googleEventId: varchar("google_event_id", { length: 256 }),
+
   createdAt: timestamp("created_at").defaultNow().notNull(),
 
   updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
@@ -92,6 +96,14 @@ export const sessionCrew = mysqlTable("session_crew", {
   }),
 
   crewRoleItemId: int("crew_role_item_id"),
+
+  /** Agreed payout for this assignment (studio currency). */
+  feeAmount: decimal("fee_amount", { precision: 12, scale: 2 }),
+
+  paidAt: timestamp("paid_at"),
+
+  /** Expense row created when marked paid. */
+  expenseId: int("expense_id"),
 
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });

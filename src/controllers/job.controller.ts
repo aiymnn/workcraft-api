@@ -124,6 +124,11 @@ export async function createJobController(req: AuthenticatedRequest, res: Respon
     const studioId = requireStudioId(req, res);
     if (studioId === null) return;
     const job = await createJob(studioId, req.body);
+    if (req.userId && req.body?.sessions) {
+      void import("../services/google-sync.service.js").then(({ syncJobSessionsToCalendarBestEffort }) =>
+        syncJobSessionsToCalendarBestEffort(req.userId!, studioId, job.id),
+      );
+    }
     return res.status(201).json({ status: "success", data: { job } });
   } catch (error) {
     return handleError(error, res, "Unable to create job.");
@@ -139,6 +144,11 @@ export async function updateJobController(req: AuthenticatedRequest, res: Respon
       return res.status(400).json({ status: "error", message: "Invalid job id." });
     }
     const job = await updateJob(studioId, id, req.body);
+    if (req.userId && req.body?.sessions !== undefined) {
+      void import("../services/google-sync.service.js").then(({ syncJobSessionsToCalendarBestEffort }) =>
+        syncJobSessionsToCalendarBestEffort(req.userId!, studioId, job.id),
+      );
+    }
     return res.status(200).json({ status: "success", data: { job } });
   } catch (error) {
     return handleError(error, res, "Unable to update job.");

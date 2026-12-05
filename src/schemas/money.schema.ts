@@ -76,6 +76,13 @@ export const createExpenseSchema = z.object({
   notes: z.string().trim().max(8000).optional().nullable(),
 });
 
+/** Base64 receipt → Google Drive "Workcraft Receipts" folder. */
+export const driveReceiptUploadSchema = z.object({
+  filename: z.string().trim().min(1).max(255),
+  mimeType: z.string().trim().min(1).max(120),
+  contentBase64: z.string().min(1).max(8_000_000),
+});
+
 export const updateExpenseSchema = createExpenseSchema.partial();
 
 export const createDrawingSchema = z.object({

@@ -18,6 +18,7 @@ import {
 import {
   buildGoogleAuthUrl,
   exchangeGoogleCode,
+  GoogleOauthError,
   googleScopes,
   isGoogleConfigured,
   type GoogleOauthPurpose,
@@ -580,7 +581,20 @@ export async function syncGoogle(userId: number, purpose: GoogleOauthPurpose) {
     );
   }
 
-  return { synced: true as const, purpose, syncedAt: new Date() };
+  const { syncDriveReceiptsFolder, syncStudioCalendar } =
+    await import("./google-sync.service.js");
+
+  try {
+    if (purpose === "calendar") {
+      return await syncStudioCalendar(userId);
+    }
+    return await syncDriveReceiptsFolder(userId);
+  } catch (error) {
+    if (error instanceof GoogleOauthError) {
+      throw new AccountServiceError(error.message, error.statusCode);
+    }
+    throw error;
+  }
 }
 
 /* ------------------------------------------------------------- footage portal */

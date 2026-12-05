@@ -14,6 +14,7 @@ import {
   payments,
 } from "../db/schema/money.js";
 import { portalTokens } from "../db/schema/portal_tokens.js";
+import { isChipConfigured } from "../lib/chip.js";
 import { MoneyServiceError } from "./money.service.js";
 
 function hashToken(token: string) {
@@ -196,7 +197,11 @@ export async function getPublicPortal(token: string) {
   }
 
   return {
-    studio,
+    studio: {
+      ...studio,
+      // Pay online CTA only when studio opted in AND CHIP env is configured.
+      chipEnabled: Boolean(studio.chipEnabled) && isChipConfigured(),
+    },
     job: {
       id: jobRow.job.id,
       number: jobRow.job.number,

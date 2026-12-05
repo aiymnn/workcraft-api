@@ -202,10 +202,11 @@ export async function sendQuotationEmail(
     ...(attachments !== undefined ? { attachments } : {}),
   });
 
-  const status =
-    input.markSent === true
-      ? await markQuotationSent(studioId, quotation)
-      : quotation.status;
+  // Successful send marks SENT unless the caller explicitly opts out.
+  const shouldMarkSent = input.markSent !== false;
+  const status = shouldMarkSent
+    ? await markQuotationSent(studioId, quotation)
+    : quotation.status;
 
   return {
     quotationId: quotation.id,

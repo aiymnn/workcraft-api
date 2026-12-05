@@ -1,8 +1,20 @@
-import { and, asc, count, eq, like, or, type SQL } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  eq,
+  gt,
+  like,
+  lt,
+  ne,
+  or,
+  type SQL,
+} from "drizzle-orm";
 import { db } from "../db/database.js";
 import { crewContacts } from "../db/schema/crew_contacts.js";
+import { equipmentBookings } from "../db/schema/equipment_bookings.js";
 import { equipmentAssets } from "../db/schema/equipment_assets.js";
-import { jobs } from "../db/schema/jobs.js";
+import { jobSessions, jobs } from "../db/schema/jobs.js";
 import type { equipmentStatuses } from "../schemas/equipment.schema.js";
 
 export class EquipmentServiceError extends Error {
@@ -29,6 +41,8 @@ type EquipmentInput = {
   crewContactId?: number | null;
 };
 
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 function emptyToNull(value: string | null | undefined) {
   if (value === undefined || value === null) return null;
   const trimmed = value.trim();
@@ -37,13 +51,14 @@ function emptyToNull(value: string | null | undefined) {
 
 async function assertJobInStudio(studioId: number, jobId: number) {
   const rows = await db
-    .select({ id: jobs.id })
+    .select({ id: jobs.id, number: jobs.number })
     .from(jobs)
     .where(and(eq(jobs.id, jobId), eq(jobs.studioId, studioId)))
     .limit(1);
   if (!rows[0]) {
     throw new EquipmentServiceError("Job not found for this studio.", 400);
   }
+  return rows[0];
 }
 
 async function assertCrewContactInStudio(studioId: number, crewId: number) {
@@ -60,6 +75,113 @@ async function assertCrewContactInStudio(studioId: number, crewId: number) {
       400,
     );
   }
+}
+
+async function jobSessionWindow(jobId: number) {
+  const sessions = await db
+    .select({
+      startsAt: jobSessions.startsAt,
+      endsAt: jobSessions.endsAt,
+    })
+    .from(jobSessions)
+    .where(eq(jobSessions.jobId, jobId))
+    .orderBy(asc(jobSessions.startsAt));
+
+  if (sessions.length === 0) {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(start);
+    end.setDate(end.getDate() + 1);
+    return { startsAt: start, endsAt: end };
+  }
+
+  const starts = sessions.map((s) => s.startsAt);
+  const ends = sessions.map((s) => s.endsAt ?? s.startsAt);
+  const startsAt = new Date(Math.min(...starts.map((d) => d.getTime())));
+  const endsAt = new Date(Math.max(...ends.map((d) => d.getTime())));
+  if (endsAt.getTime() <= startsAt.getTime()) {
+    endsAt.setTime(startsAt.getTime() + 60 * 60 * 1000);
+  }
+  return { startsAt, endsAt };
+}
+
+async function findConflicts(
+  studioId: number,
+  assetId: number,
+  startsAt: Date,
+  endsAt: Date,
+  excludeJobId?: number | null,
+) {
+  const conditions: SQL[] = [
+    eq(equipmentBookings.studioId, studioId),
+    eq(equipmentBookings.equipmentAssetId, assetId),
+    lt(equipmentBookings.startsAt, endsAt),
+    gt(equipmentBookings.endsAt, startsAt),
+  ];
+  if (excludeJobId != null) {
+    conditions.push(ne(equipmentBookings.jobId, excludeJobId));
+  }
+
+  return db
+    .select({
+      jobId: equipmentBookings.jobId,
+      jobNumber: jobs.number,
+      startsAt: equipmentBookings.startsAt,
+      endsAt: equipmentBookings.endsAt,
+    })
+    .from(equipmentBookings)
+    .innerJoin(jobs, eq(equipmentBookings.jobId, jobs.id))
+    .where(and(...conditions))
+    .limit(5);
+}
+
+async function syncBookingForJob(
+  studioId: number,
+  assetId: number,
+  jobId: number,
+  tx: Tx,
+) {
+  const window = await jobSessionWindow(jobId);
+  const conflicts = await findConflicts(
+    studioId,
+    assetId,
+    window.startsAt,
+    window.endsAt,
+    jobId,
+  );
+  if (conflicts.length > 0) {
+    const labels = conflicts
+      .map((c) => c.jobNumber ?? `Job #${c.jobId}`)
+      .join(", ");
+    throw new EquipmentServiceError(
+      `This kit overlaps another booking (${labels}).`,
+      409,
+    );
+  }
+
+  await tx
+    .delete(equipmentBookings)
+    .where(
+      and(
+        eq(equipmentBookings.equipmentAssetId, assetId),
+        eq(equipmentBookings.jobId, jobId),
+      ),
+    );
+
+  await tx.insert(equipmentBookings).values({
+    studioId,
+    equipmentAssetId: assetId,
+    jobId,
+    sessionId: null,
+    startsAt: window.startsAt,
+    endsAt: window.endsAt,
+  });
+}
+
+async function clearBookingsForAsset(assetId: number, tx: Tx) {
+  await tx
+    .delete(equipmentBookings)
+    .where(eq(equipmentBookings.equipmentAssetId, assetId));
 }
 
 export async function listEquipment(params: {
@@ -134,23 +256,40 @@ export async function createEquipment(studioId: number, input: EquipmentInput) {
     throw new EquipmentServiceError("Name is required.", 400);
   }
 
+  const status = input.status ?? "IN_STUDIO";
+  if (status === "IN_REPAIR" || status === "RETIRED") {
+    if (input.jobId) {
+      throw new EquipmentServiceError(
+        "Repairing or retired kit cannot be assigned to a job.",
+        409,
+      );
+    }
+  }
+
   if (input.jobId) await assertJobInStudio(studioId, input.jobId);
   if (input.crewContactId) {
     await assertCrewContactInStudio(studioId, input.crewContactId);
   }
 
-  const result = await db.insert(equipmentAssets).values({
-    studioId,
-    name,
-    category: emptyToNull(input.category),
-    serial: emptyToNull(input.serial),
-    status: input.status ?? "IN_STUDIO",
-    notes: emptyToNull(input.notes),
-    jobId: input.jobId ?? null,
-    crewContactId: input.crewContactId ?? null,
+  const assetId = await db.transaction(async (tx) => {
+    const result = await tx.insert(equipmentAssets).values({
+      studioId,
+      name,
+      category: emptyToNull(input.category),
+      serial: emptyToNull(input.serial),
+      status,
+      notes: emptyToNull(input.notes),
+      jobId: input.jobId ?? null,
+      crewContactId: input.crewContactId ?? null,
+    });
+    const id = result[0].insertId;
+    if (status === "ON_JOB" && input.jobId) {
+      await syncBookingForJob(studioId, id, input.jobId, tx);
+    }
+    return id;
   });
 
-  const created = await getEquipment(studioId, result[0].insertId);
+  const created = await getEquipment(studioId, assetId);
   if (!created) {
     throw new EquipmentServiceError("Failed to create equipment asset.", 500);
   }
@@ -170,6 +309,20 @@ export async function updateEquipment(
   if (input.jobId) await assertJobInStudio(studioId, input.jobId);
   if (input.crewContactId) {
     await assertCrewContactInStudio(studioId, input.crewContactId);
+  }
+
+  const nextStatus = input.status ?? existing.status;
+  const nextJobId =
+    input.jobId !== undefined ? input.jobId : existing.jobId;
+
+  if (
+    (nextStatus === "IN_REPAIR" || nextStatus === "RETIRED") &&
+    nextJobId != null
+  ) {
+    throw new EquipmentServiceError(
+      "Repairing or retired kit cannot stay assigned to a job.",
+      409,
+    );
   }
 
   const updates: Partial<typeof equipmentAssets.$inferInsert> = {};
@@ -195,12 +348,23 @@ export async function updateEquipment(
     );
   }
 
-  await db
-    .update(equipmentAssets)
-    .set(updates)
-    .where(
-      and(eq(equipmentAssets.id, id), eq(equipmentAssets.studioId, studioId)),
-    );
+  await db.transaction(async (tx) => {
+    await tx
+      .update(equipmentAssets)
+      .set(updates)
+      .where(
+        and(eq(equipmentAssets.id, id), eq(equipmentAssets.studioId, studioId)),
+      );
+
+    if (nextStatus === "ON_JOB" && nextJobId != null) {
+      await syncBookingForJob(studioId, id, nextJobId, tx);
+    } else if (
+      nextStatus !== "ON_JOB" ||
+      nextJobId == null
+    ) {
+      await clearBookingsForAsset(id, tx);
+    }
+  });
 
   const updated = await getEquipment(studioId, id);
   if (!updated) {
@@ -215,11 +379,25 @@ export async function deleteEquipment(studioId: number, id: number) {
     throw new EquipmentServiceError("Equipment asset not found.", 404);
   }
 
-  await db
-    .delete(equipmentAssets)
-    .where(
-      and(eq(equipmentAssets.id, id), eq(equipmentAssets.studioId, studioId)),
-    );
+  await db.transaction(async (tx) => {
+    await clearBookingsForAsset(id, tx);
+    await tx
+      .delete(equipmentAssets)
+      .where(
+        and(eq(equipmentAssets.id, id), eq(equipmentAssets.studioId, studioId)),
+      );
+  });
 
   return { id, deleted: true as const };
+}
+
+/** Exposed for diagnostics / future availability UI. */
+export async function listEquipmentConflicts(
+  studioId: number,
+  assetId: number,
+  startsAt: Date,
+  endsAt: Date,
+  excludeJobId?: number | null,
+) {
+  return findConflicts(studioId, assetId, startsAt, endsAt, excludeJobId);
 }
