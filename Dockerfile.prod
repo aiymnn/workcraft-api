@@ -23,6 +23,9 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/docs ./docs
 COPY --from=builder /app/assets ./assets
 
+RUN mkdir -p /app/uploads/logos \
+  && chown -R node:node /app/uploads
+
 USER node
 
 EXPOSE 3000
