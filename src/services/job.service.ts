@@ -26,6 +26,34 @@ import {
   jobs,
   sessionCrew,
 } from "../db/schema/jobs.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
+/** Job fields kept in the audit trail (nested lists are summarised separately). */
+const JOB_AUDIT_FIELDS = [
+  "clientId",
+  "quotationId",
+  "status",
+  "jobTypeItemId",
+  "leadSourceItemId",
+  "cancelReasonItemId",
+  "notes",
+] as const;
+
+function crewAuditRows(
+  crew: ReadonlyArray<{
+    studioMemberId?: number | null;
+    crewContactId?: number | null;
+    crewRoleItemId?: number | null;
+    feeAmount?: string | null;
+  }>,
+) {
+  return crew.map((row) => ({
+    studioMemberId: row.studioMemberId ?? null,
+    crewContactId: row.crewContactId ?? null,
+    crewRoleItemId: row.crewRoleItemId ?? null,
+    feeAmount: row.feeAmount ?? null,
+  }));
+}
 
 export class JobServiceError extends Error {
   constructor(
@@ -586,6 +614,35 @@ export async function createJob(
     await insertChecklist(id, input.checklistItems ?? [], tx);
     await insertDeliverables(id, input.deliverables ?? [], tx);
     await insertContracts(id, input.contracts ?? [], tx);
+    const number = formatJobNumber(id);
+    await recordAudit(tx, {
+      studioId,
+      action: "job.created",
+      module: "jobs",
+      entityType: "job",
+      entityId: id,
+      entityLabel: number,
+      summary: `Created job ${number}`,
+      changes: diffChanges(
+        null,
+        {
+          clientId: input.clientId,
+          quotationId: input.quotationId ?? null,
+          status: input.status ?? "CONFIRMED",
+          jobTypeItemId: input.jobTypeItemId ?? null,
+          leadSourceItemId: input.leadSourceItemId ?? null,
+          cancelReasonItemId: input.cancelReasonItemId ?? null,
+          notes: emptyToNull(input.notes),
+        },
+        JOB_AUDIT_FIELDS,
+      ),
+      metadata: {
+        sessions: input.sessions?.length ?? 0,
+        checklistItems: input.checklistItems?.length ?? 0,
+        deliverables: input.deliverables?.length ?? 0,
+        contracts: input.contracts?.length ?? 0,
+      },
+    });
     return id;
   });
 
@@ -715,6 +772,33 @@ export async function updateJob(
         await insertContracts(id, input.contracts, tx);
       }
     }
+
+    const changes = diffChanges(
+      existing,
+      { ...existing, ...updates },
+      JOB_AUDIT_FIELDS,
+    );
+    const replaced: Record<string, number> = {};
+    if (input.sessions !== undefined) replaced.sessions = input.sessions.length;
+    if (input.checklistItems !== undefined)
+      replaced.checklistItems = input.checklistItems.length;
+    if (input.deliverables !== undefined)
+      replaced.deliverables = input.deliverables.length;
+    if (input.contracts !== undefined) replaced.contracts = input.contracts.length;
+    const label = existing.number ?? `Job #${id}`;
+    await recordAudit(tx, {
+      studioId,
+      action: changes?.status ? "job.status_changed" : "job.updated",
+      module: "jobs",
+      entityType: "job",
+      entityId: id,
+      entityLabel: label,
+      summary: changes?.status
+        ? `Changed job ${label} from ${String(changes.status.from)} to ${String(changes.status.to)}`
+        : `Updated job ${label}`,
+      changes,
+      metadata: Object.keys(replaced).length > 0 ? { replaced } : {},
+    });
   });
 
   const updated = await getJob(studioId, id);
@@ -781,6 +865,25 @@ export async function replaceJobSessionCrew(
         }),
       );
     }
+
+    const label = job.number ?? `Job #${jobId}`;
+    await recordAudit(tx, {
+      studioId,
+      action: "job.crew_assigned",
+      module: "jobs",
+      entityType: "job",
+      entityId: jobId,
+      entityLabel: label,
+      summary: `Set crew (${input.crew.length}) on ${
+        targets.length > 1 ? `all ${targets.length} sessions` : "one session"
+      } of job ${label}`,
+      changes: diffChanges(
+        { crew: crewAuditRows(anchor.crew) },
+        { crew: crewAuditRows(input.crew) },
+        ["crew"],
+      ),
+      metadata: { sessionIds: targets.map((session) => session.id) },
+    });
   });
 
   const updated = await getJob(studioId, jobId);
@@ -810,9 +913,28 @@ export async function deleteJobSession(
     );
   }
 
-  await db
-    .delete(jobSessions)
-    .where(and(eq(jobSessions.id, sessionId), eq(jobSessions.jobId, jobId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(jobSessions)
+      .where(and(eq(jobSessions.id, sessionId), eq(jobSessions.jobId, jobId)));
+    const label = job.number ?? `Job #${jobId}`;
+    await recordAudit(tx, {
+      studioId,
+      action: "job.session_deleted",
+      module: "jobs",
+      entityType: "job",
+      entityId: jobId,
+      entityLabel: label,
+      summary: `Deleted a session from job ${label}`,
+      changes: diffChanges(session, null, [
+        "startsAt",
+        "endsAt",
+        "venue",
+        "label",
+      ]),
+      metadata: { sessionId, crew: crewAuditRows(session.crew) },
+    });
+  });
 
   const updated = await getJob(studioId, jobId);
   if (!updated) throw new JobServiceError("Job not found.", 404);
@@ -876,9 +998,23 @@ export async function deleteJob(studioId: number, id: number) {
     );
   }
 
-  await db
-    .delete(jobs)
-    .where(and(eq(jobs.id, id), eq(jobs.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(jobs)
+      .where(and(eq(jobs.id, id), eq(jobs.studioId, studioId)));
+    const label = existing.number ?? `Job #${id}`;
+    await recordAudit(tx, {
+      studioId,
+      action: "job.deleted",
+      module: "jobs",
+      entityType: "job",
+      entityId: id,
+      entityLabel: label,
+      summary: `Deleted job ${label}${existing.client ? ` for ${existing.client.name}` : ""}`,
+      changes: diffChanges(existing, null, JOB_AUDIT_FIELDS),
+      metadata: { sessions: existing.sessions.length },
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -910,15 +1046,41 @@ export async function patchChecklistItem(
     throw new JobServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(jobChecklistItems)
-    .set(updates)
-    .where(
-      and(
-        eq(jobChecklistItems.id, itemId),
-        eq(jobChecklistItems.jobId, jobId),
-      ),
-    );
+  await db.transaction(async (tx) => {
+    await tx
+      .update(jobChecklistItems)
+      .set(updates)
+      .where(
+        and(
+          eq(jobChecklistItems.id, itemId),
+          eq(jobChecklistItems.jobId, jobId),
+        ),
+      );
+    const label = job.number ?? `Job #${jobId}`;
+    const itemLabel = updates.label ?? item.label;
+    const summary =
+      input.done === true
+        ? `Ticked "${itemLabel}" on job ${label}`
+        : input.done === false
+          ? `Unticked "${itemLabel}" on job ${label}`
+          : `Edited checklist item "${itemLabel}" on job ${label}`;
+    await recordAudit(tx, {
+      studioId,
+      action: "job.checklist_updated",
+      module: "jobs",
+      entityType: "job",
+      entityId: jobId,
+      entityLabel: label,
+      summary,
+      changes: diffChanges(item, { ...item, ...updates }, [
+        "label",
+        "phase",
+        "sortOrder",
+        "doneAt",
+      ]),
+      metadata: { checklistItemId: itemId },
+    });
+  });
 
   return getJob(studioId, jobId);
 }
@@ -953,15 +1115,39 @@ export async function patchDeliverable(
     throw new JobServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(jobDeliverables)
-    .set(updates)
-    .where(
-      and(
-        eq(jobDeliverables.id, deliverableId),
-        eq(jobDeliverables.jobId, jobId),
-      ),
-    );
+  await db.transaction(async (tx) => {
+    await tx
+      .update(jobDeliverables)
+      .set(updates)
+      .where(
+        and(
+          eq(jobDeliverables.id, deliverableId),
+          eq(jobDeliverables.jobId, jobId),
+        ),
+      );
+    const label = job.number ?? `Job #${jobId}`;
+    const title = updates.title ?? item.title;
+    const changes = diffChanges(item, { ...item, ...updates }, [
+      "title",
+      "status",
+      "clientVisible",
+      "url",
+      "sortOrder",
+    ]);
+    await recordAudit(tx, {
+      studioId,
+      action: "job.deliverable_updated",
+      module: "jobs",
+      entityType: "job",
+      entityId: jobId,
+      entityLabel: label,
+      summary: changes?.status
+        ? `Marked deliverable "${title}" as ${String(changes.status.to)} on job ${label}`
+        : `Edited deliverable "${title}" on job ${label}`,
+      changes,
+      metadata: { deliverableId },
+    });
+  });
 
   return getJob(studioId, jobId);
 }

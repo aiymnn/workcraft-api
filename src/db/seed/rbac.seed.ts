@@ -54,6 +54,8 @@ const permissionDefinitions = [
   ["equipment.create", "Create equipment"],
   ["equipment.update", "Update equipment"],
   ["equipment.delete", "Delete equipment"],
+
+  ["audit.view", "View the studio audit trail"],
 ] as const;
 
 const roleDefinitions = [

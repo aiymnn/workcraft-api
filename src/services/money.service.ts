@@ -27,6 +27,42 @@ import {
   ownerDrawings,
   payments,
 } from "../db/schema/money.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
+const PAYMENT_FIELDS = [
+  "jobId",
+  "milestoneId",
+  "amount",
+  "status",
+  "paidAt",
+  "payMethodItemId",
+  "bankItemId",
+  "notes",
+] as const;
+
+const EXPENSE_FIELDS = [
+  "jobId",
+  "amount",
+  "categoryItemId",
+  "taxBucket",
+  "spentAt",
+  "receiptUrl",
+  "notes",
+] as const;
+
+function milestoneSummary(
+  milestones: { label: string; amount: string; dueDate?: Date | string | null }[],
+) {
+  return milestones.map((m) => {
+    const due =
+      m.dueDate instanceof Date
+        ? m.dueDate.toISOString().slice(0, 10)
+        : m.dueDate
+          ? String(m.dueDate).slice(0, 10)
+          : null;
+    return `${m.label.trim()}: ${m.amount}${due ? ` due ${due}` : ""}`;
+  });
+}
 
 export class MoneyServiceError extends Error {
   constructor(
@@ -225,6 +261,21 @@ export async function createInvoiceInTx(
   });
   const id = result[0].insertId;
   await replaceMilestones(id, input.milestones ?? [], tx);
+  await recordAudit(tx, {
+    studioId,
+    action: "invoice.created",
+    module: "money",
+    entityType: "invoice",
+    entityId: id,
+    entityLabel: allocated.number,
+    summary: `Created invoice ${allocated.number}${input.quotationId ? " from a quotation" : ""}`,
+    metadata: {
+      jobId: input.jobId,
+      quotationId: input.quotationId ?? null,
+      status: input.status ?? "DRAFT",
+      milestones: milestoneSummary(input.milestones ?? []),
+    },
+  });
   return id;
 }
 
@@ -292,6 +343,39 @@ export async function updateInvoice(
     if (input.milestones !== undefined) {
       await replaceMilestones(id, input.milestones, tx);
     }
+
+    const changes = diffChanges(
+      {
+        status: existing.status,
+        notes: existing.notes,
+        templateId: existing.templateId,
+        milestones: milestoneSummary(existing.milestones),
+      },
+      {
+        status: updates.status ?? existing.status,
+        notes: updates.notes !== undefined ? updates.notes : existing.notes,
+        templateId: updates.templateId ?? existing.templateId,
+        milestones:
+          input.milestones !== undefined
+            ? milestoneSummary(input.milestones)
+            : milestoneSummary(existing.milestones),
+      },
+      ["status", "notes", "templateId", "milestones"],
+    );
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "invoice.updated",
+        module: "money",
+        entityType: "invoice",
+        entityId: id,
+        entityLabel: existing.number,
+        summary: changes.status
+          ? `Changed invoice ${existing.number} status to ${String(changes.status.to)}`
+          : `Updated invoice ${existing.number}`,
+        changes,
+      });
+    }
   });
 
   const updated = await getInvoice(studioId, id);
@@ -302,9 +386,25 @@ export async function updateInvoice(
 export async function deleteInvoice(studioId: number, id: number) {
   const existing = await getInvoice(studioId, id);
   if (!existing) throw new MoneyServiceError("Invoice not found.", 404);
-  await db
-    .delete(invoices)
-    .where(and(eq(invoices.id, id), eq(invoices.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(invoices)
+      .where(and(eq(invoices.id, id), eq(invoices.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "invoice.deleted",
+      module: "money",
+      entityType: "invoice",
+      entityId: id,
+      entityLabel: existing.number,
+      summary: `Deleted invoice ${existing.number}`,
+      metadata: {
+        status: existing.status,
+        jobId: existing.jobId,
+        milestones: milestoneSummary(existing.milestones),
+      },
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -373,19 +473,34 @@ export async function createPayment(
 ) {
   if (input.jobId != null) await assertJobInStudio(studioId, input.jobId);
 
-  const result = await db.insert(payments).values({
+  const values = {
     studioId,
     jobId: input.jobId ?? null,
     milestoneId: input.milestoneId ?? null,
     amount: input.amount,
-    status: input.status ?? "UNPAID",
+    status: input.status ?? ("UNPAID" as const),
     paidAt: parseDate(input.paidAt),
     payMethodItemId: input.payMethodItemId ?? null,
     bankItemId: input.bankItemId ?? null,
     notes: emptyToNull(input.notes),
+  };
+  const paymentId = await db.transaction(async (tx) => {
+    const result = await tx.insert(payments).values(values);
+    const newId = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "payment.created",
+      module: "money",
+      entityType: "payment",
+      entityId: newId,
+      entityLabel: `Payment ${values.amount}`,
+      summary: `Recorded payment of ${values.amount} (${values.status})`,
+      changes: diffChanges(null, values, PAYMENT_FIELDS),
+    });
+    return newId;
   });
 
-  const created = await getPayment(studioId, result[0].insertId);
+  const created = await getPayment(studioId, paymentId);
   if (!created) throw new MoneyServiceError("Failed to create payment.", 500);
   return created;
 }
@@ -423,10 +538,27 @@ export async function updatePayment(
     throw new MoneyServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(payments)
-    .set(updates)
-    .where(and(eq(payments.id, id), eq(payments.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(payments)
+      .set(updates)
+      .where(and(eq(payments.id, id), eq(payments.studioId, studioId)));
+    const changes = diffChanges(existing, { ...existing, ...updates }, PAYMENT_FIELDS);
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "payment.updated",
+        module: "money",
+        entityType: "payment",
+        entityId: id,
+        entityLabel: `Payment ${existing.amount}`,
+        summary: changes.status
+          ? `Marked payment of ${existing.amount} as ${String(changes.status.to)}`
+          : `Updated payment of ${existing.amount}`,
+        changes,
+      });
+    }
+  });
 
   const updated = await getPayment(studioId, id);
   if (!updated) throw new MoneyServiceError("Payment not found.", 404);
@@ -436,9 +568,21 @@ export async function updatePayment(
 export async function deletePayment(studioId: number, id: number) {
   const existing = await getPayment(studioId, id);
   if (!existing) throw new MoneyServiceError("Payment not found.", 404);
-  await db
-    .delete(payments)
-    .where(and(eq(payments.id, id), eq(payments.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(payments)
+      .where(and(eq(payments.id, id), eq(payments.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "payment.deleted",
+      module: "money",
+      entityType: "payment",
+      entityId: id,
+      entityLabel: `Payment ${existing.amount}`,
+      summary: `Deleted payment of ${existing.amount} (${existing.status})`,
+      changes: diffChanges(existing, null, PAYMENT_FIELDS),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -506,18 +650,33 @@ export async function createExpense(
 ) {
   if (input.jobId != null) await assertJobInStudio(studioId, input.jobId);
 
-  const result = await db.insert(expenses).values({
+  const values = {
     studioId,
     jobId: input.jobId ?? null,
     amount: input.amount,
     categoryItemId: input.categoryItemId ?? null,
-    taxBucket: input.taxBucket ?? "CLAIMABLE",
+    taxBucket: input.taxBucket ?? ("CLAIMABLE" as const),
     spentAt: parseDate(input.spentAt, true)!,
     receiptUrl: emptyToNull(input.receiptUrl),
     notes: emptyToNull(input.notes),
+  };
+  const expenseId = await db.transaction(async (tx) => {
+    const result = await tx.insert(expenses).values(values);
+    const newId = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "expense.created",
+      module: "money",
+      entityType: "expense",
+      entityId: newId,
+      entityLabel: `Expense ${values.amount}`,
+      summary: `Recorded expense of ${values.amount}${values.notes ? ` (${values.notes})` : ""}`,
+      changes: diffChanges(null, values, EXPENSE_FIELDS),
+    });
+    return newId;
   });
 
-  const created = await getExpense(studioId, result[0].insertId);
+  const created = await getExpense(studioId, expenseId);
   if (!created) throw new MoneyServiceError("Failed to create expense.", 500);
   return created;
 }
@@ -555,10 +714,25 @@ export async function updateExpense(
     throw new MoneyServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(expenses)
-    .set(updates)
-    .where(and(eq(expenses.id, id), eq(expenses.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(expenses)
+      .set(updates)
+      .where(and(eq(expenses.id, id), eq(expenses.studioId, studioId)));
+    const changes = diffChanges(existing, { ...existing, ...updates }, EXPENSE_FIELDS);
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "expense.updated",
+        module: "money",
+        entityType: "expense",
+        entityId: id,
+        entityLabel: `Expense ${existing.amount}`,
+        summary: `Updated expense of ${existing.amount}`,
+        changes,
+      });
+    }
+  });
 
   const updated = await getExpense(studioId, id);
   if (!updated) throw new MoneyServiceError("Expense not found.", 404);
@@ -568,9 +742,21 @@ export async function updateExpense(
 export async function deleteExpense(studioId: number, id: number) {
   const existing = await getExpense(studioId, id);
   if (!existing) throw new MoneyServiceError("Expense not found.", 404);
-  await db
-    .delete(expenses)
-    .where(and(eq(expenses.id, id), eq(expenses.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(expenses)
+      .where(and(eq(expenses.id, id), eq(expenses.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "expense.deleted",
+      module: "money",
+      entityType: "expense",
+      entityId: id,
+      entityLabel: `Expense ${existing.amount}`,
+      summary: `Deleted expense of ${existing.amount}`,
+      changes: diffChanges(existing, null, EXPENSE_FIELDS),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -588,16 +774,31 @@ export async function createDrawing(
   studioId: number,
   input: { amount: string; drawnAt: string; notes?: string | null },
 ) {
-  const result = await db.insert(ownerDrawings).values({
+  const values = {
     studioId,
     amount: input.amount,
     drawnAt: parseDate(input.drawnAt, true)!,
     notes: emptyToNull(input.notes),
+  };
+  const drawingId = await db.transaction(async (tx) => {
+    const result = await tx.insert(ownerDrawings).values(values);
+    const newId = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "drawing.created",
+      module: "money",
+      entityType: "owner_drawing",
+      entityId: newId,
+      entityLabel: `Drawing ${values.amount}`,
+      summary: `Recorded owner drawing of ${values.amount}`,
+      changes: diffChanges(null, values, ["amount", "drawnAt", "notes"]),
+    });
+    return newId;
   });
   const rows = await db
     .select()
     .from(ownerDrawings)
-    .where(eq(ownerDrawings.id, result[0].insertId))
+    .where(eq(ownerDrawings.id, drawingId))
     .limit(1);
   return rows[0]!;
 }
@@ -608,10 +809,23 @@ export async function deleteDrawing(studioId: number, id: number) {
     .from(ownerDrawings)
     .where(and(eq(ownerDrawings.id, id), eq(ownerDrawings.studioId, studioId)))
     .limit(1);
-  if (!rows[0]) throw new MoneyServiceError("Drawing not found.", 404);
-  await db
-    .delete(ownerDrawings)
-    .where(and(eq(ownerDrawings.id, id), eq(ownerDrawings.studioId, studioId)));
+  const drawing = rows[0];
+  if (!drawing) throw new MoneyServiceError("Drawing not found.", 404);
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(ownerDrawings)
+      .where(and(eq(ownerDrawings.id, id), eq(ownerDrawings.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "drawing.deleted",
+      module: "money",
+      entityType: "owner_drawing",
+      entityId: id,
+      entityLabel: `Drawing ${drawing.amount}`,
+      summary: `Deleted owner drawing of ${drawing.amount}`,
+      changes: diffChanges(drawing, null, ["amount", "drawnAt", "notes"]),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -635,18 +849,39 @@ export async function createOtherIncome(
     notes?: string | null;
   },
 ) {
-  const result = await db.insert(otherIncome).values({
+  const values = {
     studioId,
     amount: input.amount,
     categoryItemId: input.categoryItemId ?? null,
     countsTowardProfit: input.countsTowardProfit ?? true,
     receivedAt: parseDate(input.receivedAt, true)!,
     notes: emptyToNull(input.notes),
+  };
+  const incomeId = await db.transaction(async (tx) => {
+    const result = await tx.insert(otherIncome).values(values);
+    const newId = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "other_income.created",
+      module: "money",
+      entityType: "other_income",
+      entityId: newId,
+      entityLabel: `Other income ${values.amount}`,
+      summary: `Recorded other income of ${values.amount}`,
+      changes: diffChanges(null, values, [
+        "amount",
+        "categoryItemId",
+        "countsTowardProfit",
+        "receivedAt",
+        "notes",
+      ]),
+    });
+    return newId;
   });
   const rows = await db
     .select()
     .from(otherIncome)
-    .where(eq(otherIncome.id, result[0].insertId))
+    .where(eq(otherIncome.id, incomeId))
     .limit(1);
   return rows[0]!;
 }
@@ -657,10 +892,29 @@ export async function deleteOtherIncome(studioId: number, id: number) {
     .from(otherIncome)
     .where(and(eq(otherIncome.id, id), eq(otherIncome.studioId, studioId)))
     .limit(1);
-  if (!rows[0]) throw new MoneyServiceError("Other income not found.", 404);
-  await db
-    .delete(otherIncome)
-    .where(and(eq(otherIncome.id, id), eq(otherIncome.studioId, studioId)));
+  const income = rows[0];
+  if (!income) throw new MoneyServiceError("Other income not found.", 404);
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(otherIncome)
+      .where(and(eq(otherIncome.id, id), eq(otherIncome.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "other_income.deleted",
+      module: "money",
+      entityType: "other_income",
+      entityId: id,
+      entityLabel: `Other income ${income.amount}`,
+      summary: `Deleted other income of ${income.amount}`,
+      changes: diffChanges(income, null, [
+        "amount",
+        "categoryItemId",
+        "countsTowardProfit",
+        "receivedAt",
+        "notes",
+      ]),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -1001,6 +1255,17 @@ export async function markCrewPayoutPaid(
       .update(sessionCrew)
       .set({ paidAt, expenseId })
       .where(eq(sessionCrew.id, sessionCrewId));
+
+    await recordAudit(tx, {
+      studioId,
+      action: "crew_payout.paid",
+      module: "money",
+      entityType: "session_crew",
+      entityId: sessionCrewId,
+      entityLabel: personName,
+      summary: `Marked crew payout of ${amount.toFixed(2)} to ${personName} as paid (${row.clientName})`,
+      metadata: { jobId: row.jobId, expenseId },
+    });
 
     return {
       sessionCrewId,

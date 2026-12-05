@@ -4,6 +4,7 @@ import {
   completeTwoFactorLogin,
   getCurrentUserProfile,
 } from "../auth/auth.service.js";
+import { getUserPermissionNames } from "../auth/permission.service.js";
 import {
   requireAuth,
   type AuthenticatedRequest,
@@ -105,6 +106,7 @@ router.get("/me", requireAuth, async (req: AuthenticatedRequest, res) => {
         user: profile.user,
         studio: profile.studio,
         access: profile.access ?? req.studioAccess ?? null,
+        permissions: await getUserPermissionNames(req.userId),
       },
     });
   } catch (error) {

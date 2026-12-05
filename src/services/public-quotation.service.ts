@@ -7,6 +7,7 @@ import {
   QuotationServiceError,
   loadQuotationNested,
 } from "./quotation.service.js";
+import { recordAudit } from "../audit/audit.service.js";
 
 type SessionPatch = {
   id?: number;
@@ -172,6 +173,24 @@ export async function acceptPublicQuotation(
       .update(quotations)
       .set({ status: "ACCEPTED", acceptedVia: "PUBLIC", acceptedAt })
       .where(eq(quotations.id, quote.id));
+
+    const changedSessions = targets.filter(
+      (target) => Object.keys(target.updates).length > 0,
+    ).length;
+    await recordAudit(tx, {
+      studioId: quote.studioId,
+      actorType: "CLIENT",
+      actorUserId: null,
+      actorLabel: `${row.clientName} (client, booking link)`,
+      action: "quotation.accepted",
+      module: "quotations",
+      entityType: "quotation",
+      entityId: quote.id,
+      entityLabel: quote.number,
+      summary: `${row.clientName} accepted quotation ${quote.number} online${changedSessions ? ` and updated ${changedSessions} session(s)` : ""}`,
+      changes: { status: { from: quote.status, to: "ACCEPTED" } },
+      metadata: { agreementAccepted: true, changedSessions },
+    });
 
     for (const target of targets) {
       if (Object.keys(target.updates).length === 0) continue;

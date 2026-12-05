@@ -16,6 +16,17 @@ import { equipmentBookings } from "../db/schema/equipment_bookings.js";
 import { equipmentAssets } from "../db/schema/equipment_assets.js";
 import { jobSessions, jobs } from "../db/schema/jobs.js";
 import type { equipmentStatuses } from "../schemas/equipment.schema.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
+const EQUIPMENT_AUDIT_FIELDS = [
+  "name",
+  "category",
+  "serial",
+  "status",
+  "notes",
+  "jobId",
+  "crewContactId",
+] as const;
 
 export class EquipmentServiceError extends Error {
   constructor(
@@ -272,7 +283,7 @@ export async function createEquipment(studioId: number, input: EquipmentInput) {
   }
 
   const assetId = await db.transaction(async (tx) => {
-    const result = await tx.insert(equipmentAssets).values({
+    const values = {
       studioId,
       name,
       category: emptyToNull(input.category),
@@ -281,11 +292,22 @@ export async function createEquipment(studioId: number, input: EquipmentInput) {
       notes: emptyToNull(input.notes),
       jobId: input.jobId ?? null,
       crewContactId: input.crewContactId ?? null,
-    });
+    };
+    const result = await tx.insert(equipmentAssets).values(values);
     const id = result[0].insertId;
     if (status === "ON_JOB" && input.jobId) {
       await syncBookingForJob(studioId, id, input.jobId, tx);
     }
+    await recordAudit(tx, {
+      studioId,
+      action: "equipment.created",
+      module: "equipment",
+      entityType: "equipment",
+      entityId: id,
+      entityLabel: name,
+      summary: `Added equipment ${name}`,
+      changes: diffChanges(null, values, EQUIPMENT_AUDIT_FIELDS),
+    });
     return id;
   });
 
@@ -364,6 +386,27 @@ export async function updateEquipment(
     ) {
       await clearBookingsForAsset(id, tx);
     }
+
+    const changes = diffChanges(
+      existing,
+      { ...existing, ...updates },
+      EQUIPMENT_AUDIT_FIELDS,
+    );
+    if (changes) {
+      const label = updates.name ?? existing.name;
+      await recordAudit(tx, {
+        studioId,
+        action: "equipment.updated",
+        module: "equipment",
+        entityType: "equipment",
+        entityId: id,
+        entityLabel: label,
+        summary: changes.status
+          ? `Moved ${label} from ${String(changes.status.from)} to ${String(changes.status.to)}`
+          : `Updated equipment ${label}`,
+        changes,
+      });
+    }
   });
 
   const updated = await getEquipment(studioId, id);
@@ -386,6 +429,16 @@ export async function deleteEquipment(studioId: number, id: number) {
       .where(
         and(eq(equipmentAssets.id, id), eq(equipmentAssets.studioId, studioId)),
       );
+    await recordAudit(tx, {
+      studioId,
+      action: "equipment.deleted",
+      module: "equipment",
+      entityType: "equipment",
+      entityId: id,
+      entityLabel: existing.name,
+      summary: `Deleted equipment ${existing.name}`,
+      changes: diffChanges(existing, null, EQUIPMENT_AUDIT_FIELDS),
+    });
   });
 
   return { id, deleted: true as const };

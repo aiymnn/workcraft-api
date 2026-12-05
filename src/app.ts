@@ -10,6 +10,9 @@ import healthRoutes from "./routes/health.routes.js";
 import dbRoutes from "./routes/db.routes.js";
 import authRoutes from "./routes/auth.routes.js";
 import userRoutes from "./routes/user.routes.js";
+import platformRoutes from "./routes/platform.routes.js";
+import auditRoutes from "./routes/audit.routes.js";
+import { auditContextMiddleware } from "./audit/audit-context.js";
 import clientRoutes from "./routes/client.routes.js";
 import settingsRoutes from "./routes/settings.routes.js";
 import teamRoutes from "./routes/team.routes.js";
@@ -37,6 +40,9 @@ app.use(
   }),
 );
 // Provider callbacks are mounted first so they keep their raw, unparsed body.
+// Request context for the audit trail (actor, IP, user agent).
+app.use(auditContextMiddleware);
+
 app.use("/api/webhooks", webhookRoutes);
 
 app.use(express.json());
@@ -55,6 +61,8 @@ app.use("/api", healthRoutes);
 app.use("/api/db", dbRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/platform", platformRoutes);
+app.use("/api/audit", auditRoutes);
 app.use("/api/clients", clientRoutes);
 app.use("/api/settings", settingsRoutes);
 app.use("/api/team", teamRoutes);

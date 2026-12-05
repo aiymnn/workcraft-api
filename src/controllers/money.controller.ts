@@ -1,3 +1,5 @@
+import { recordAudit } from "../audit/audit.service.js";
+import { db } from "../db/database.js";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../auth/auth.middleware.js";
 import {
@@ -557,11 +559,23 @@ export async function uploadDriveReceiptController(
       });
     }
 
+    const filename = String(req.body.filename ?? "receipt");
     const uploaded = await uploadExpenseReceiptToDrive({
       userId: req.userId,
-      filename: String(req.body.filename ?? "receipt"),
+      filename,
       mimeType: String(req.body.mimeType ?? "application/octet-stream"),
       bytes,
+    });
+
+    await recordAudit(db, {
+      studioId,
+      action: "receipt.uploaded",
+      module: "money",
+      entityType: "drive_file",
+      ...(uploaded.fileId ? { entityId: uploaded.fileId } : {}),
+      entityLabel: filename.slice(0, 200),
+      summary: `Uploaded receipt ${filename.slice(0, 120)} to Google Drive`,
+      metadata: { sizeBytes: bytes.length },
     });
 
     return res.status(201).json({

@@ -5,6 +5,8 @@ import { userRoles } from "../db/schema/user_roles.js";
 import { roles } from "../db/schema/roles.js";
 import { hashPassword } from "../auth/password.js";
 
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
 export class UserServiceError extends Error {
   constructor(
     message: string,
@@ -213,6 +215,17 @@ export async function createUser(input: CreateUserInput): Promise<ListedUser> {
       );
     }
 
+    await recordAudit(tx, {
+      studioId: null,
+      action: "user.created",
+      module: "users",
+      entityType: "user",
+      entityId: insertId,
+      entityLabel: `${name} <${email}>`,
+      summary: `Created user ${name}`,
+      metadata: { email, roleIds },
+    });
+
     return insertId;
   });
 
@@ -387,9 +400,52 @@ export async function updateUser(
     }
   }
 
+  const roleNamesAfter =
+    nextRoleIds !== undefined && nextRoleIds.length > 0
+      ? (
+          await db
+            .select({ name: roles.name })
+            .from(roles)
+            .where(inArray(roles.id, nextRoleIds))
+        )
+          .map((r) => r.name)
+          .sort()
+      : nextRoleIds !== undefined
+        ? []
+        : [...existingUser.roles].sort();
+
   await db.transaction(async (tx) => {
     if (Object.keys(updates).length > 0) {
       await tx.update(users).set(updates).where(eq(users.id, userId));
+    }
+
+    const changes = diffChanges(
+      {
+        name: existingUser.name,
+        email: existingUser.email,
+        status: existingUser.status,
+        roles: [...existingUser.roles].sort(),
+      },
+      {
+        name: updates.name ?? existingUser.name,
+        email: updates.email ?? existingUser.email,
+        status: updates.status ?? existingUser.status,
+        roles: roleNamesAfter,
+      },
+      ["name", "email", "status", "roles"],
+    );
+    if (changes || updates.passwordHash) {
+      await recordAudit(tx, {
+        studioId: null,
+        action: "user.updated",
+        module: "users",
+        entityType: "user",
+        entityId: userId,
+        entityLabel: `${existingUser.name} <${existingUser.email}>`,
+        summary: `Updated user ${existingUser.name}${updates.passwordHash ? " (password reset)" : ""}`,
+        changes,
+        metadata: { passwordReset: Boolean(updates.passwordHash) },
+      });
     }
 
     if (nextRoleIds !== undefined) {
@@ -420,6 +476,8 @@ export async function deleteUser(userId: number): Promise<void> {
     const targetUsers = await tx
       .select({
         id: users.id,
+        name: users.name,
+        email: users.email,
       })
       .from(users)
       .where(eq(users.id, userId))
@@ -446,6 +504,17 @@ export async function deleteUser(userId: number): Promise<void> {
         403,
       );
     }
+
+    const target = targetUsers[0];
+    await recordAudit(tx, {
+      studioId: null,
+      action: "user.deleted",
+      module: "users",
+      entityType: "user",
+      entityId: userId,
+      entityLabel: `${target.name} <${target.email}>`,
+      summary: `Deleted user ${target.name}`,
+    });
 
     await tx.delete(userRoles).where(eq(userRoles.userId, userId));
     await tx.delete(users).where(eq(users.id, userId));

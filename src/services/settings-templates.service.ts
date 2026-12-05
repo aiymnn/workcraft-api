@@ -18,6 +18,65 @@ import {
   emailTemplateTypes,
   whatsappTemplateTypes,
 } from "../schemas/settings-templates.schema.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+function milestoneAuditView(
+  milestones: ReadonlyArray<{
+    label: string;
+    type: string;
+    value: string;
+    dueN: number;
+    dueUnit: string;
+    dueAnchor: string;
+  }>,
+) {
+  return milestones.map(
+    (m) => `${m.label.trim()}: ${m.type} ${m.value} (${m.dueN} ${m.dueUnit} ${m.dueAnchor})`,
+  );
+}
+
+function checklistAuditView(
+  items: ReadonlyArray<{ label: string; phase: string }>,
+) {
+  return items.map((item) => `[${item.phase}] ${item.label.trim()}`);
+}
+
+/** Template bodies can be long: record that they changed, not the text. */
+function bodyChange(before: string | null | undefined, after: string | null | undefined) {
+  if ((before ?? null) === (after ?? null)) return {};
+  return {
+    bodyChanged: true,
+    bodyLength: { from: before?.length ?? 0, to: after?.length ?? 0 },
+  };
+}
+
+async function auditMessageTemplate(
+  tx: Tx,
+  studioId: number,
+  channel: "email" | "whatsapp",
+  type: string,
+  before: { id: number; title: string; subject?: string; body: string } | undefined,
+  after: { title: string; subject?: string; body: string },
+) {
+  const fields = channel === "email" ? ["title", "subject"] : ["title"];
+  const changes = diffChanges(before ?? null, after, fields);
+  const body = bodyChange(before?.body, after.body);
+  if (!changes && Object.keys(body).length === 0) return;
+  const label = channel === "email" ? "email" : "WhatsApp";
+  await recordAudit(tx, {
+    studioId,
+    action: `${channel}_template.updated`,
+    module: "settings",
+    entityType: `${channel}_template`,
+    entityId: type,
+    entityLabel: after.title,
+    summary: `${before ? "Edited" : "Customised"} the ${label} template "${after.title}"`,
+    changes,
+    metadata: { type, ...body },
+  });
+}
 
 export class TemplatesServiceError extends Error {
   constructor(
@@ -147,13 +206,28 @@ export async function createPackage(
   studioId: number,
   input: { name: string; price?: string; description?: string | null },
 ) {
-  const result = await db.insert(packages).values({
+  const values = {
     studioId,
     name: input.name.trim(),
     price: input.price ?? "0.00",
     description: emptyToNull(input.description),
+  };
+  const insertId = await db.transaction(async (tx) => {
+    const result = await tx.insert(packages).values(values);
+    const id = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "package.created",
+      module: "settings",
+      entityType: "package",
+      entityId: id,
+      entityLabel: values.name,
+      summary: `Created package "${values.name}"`,
+      changes: diffChanges(null, values, ["name", "price", "description"]),
+    });
+    return id;
   });
-  const created = await getPackage(studioId, result[0].insertId);
+  const created = await getPackage(studioId, insertId);
   if (!created) throw new TemplatesServiceError("Failed to create package.", 500);
   return created;
 }
@@ -176,10 +250,30 @@ export async function updatePackage(
     throw new TemplatesServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(packages)
-    .set(updates)
-    .where(and(eq(packages.id, id), eq(packages.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(packages)
+      .set(updates)
+      .where(and(eq(packages.id, id), eq(packages.studioId, studioId)));
+    const changes = diffChanges(existing, { ...existing, ...updates }, [
+      "name",
+      "price",
+      "description",
+    ]);
+    if (changes) {
+      const label = updates.name ?? existing.name;
+      await recordAudit(tx, {
+        studioId,
+        action: "package.updated",
+        module: "settings",
+        entityType: "package",
+        entityId: id,
+        entityLabel: label,
+        summary: `Updated package "${label}"`,
+        changes,
+      });
+    }
+  });
 
   const updated = await getPackage(studioId, id);
   if (!updated) throw new TemplatesServiceError("Package not found.", 404);
@@ -189,9 +283,21 @@ export async function updatePackage(
 export async function deletePackage(studioId: number, id: number) {
   const existing = await getPackage(studioId, id);
   if (!existing) throw new TemplatesServiceError("Package not found.", 404);
-  await db
-    .delete(packages)
-    .where(and(eq(packages.id, id), eq(packages.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(packages)
+      .where(and(eq(packages.id, id), eq(packages.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "package.deleted",
+      module: "settings",
+      entityType: "package",
+      entityId: id,
+      entityLabel: existing.name,
+      summary: `Deleted package "${existing.name}"`,
+      changes: diffChanges(existing, null, ["name", "price", "description"]),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -283,6 +389,21 @@ export async function createPaymentPlan(
     });
     const id = result[0].insertId;
     await replaceMilestones(id, input.milestones ?? [], tx);
+    const name = input.name.trim();
+    await recordAudit(tx, {
+      studioId,
+      action: "payment_plan.created",
+      module: "settings",
+      entityType: "payment_plan",
+      entityId: id,
+      entityLabel: name,
+      summary: `Created payment plan "${name}"`,
+      changes: diffChanges(
+        null,
+        { name, milestones: milestoneAuditView(input.milestones ?? []) },
+        ["name", "milestones"],
+      ),
+    });
     return id;
   });
 
@@ -320,6 +441,27 @@ export async function updatePaymentPlan(
     if (input.milestones !== undefined) {
       await replaceMilestones(id, input.milestones, tx);
     }
+    const changes = diffChanges(
+      { name: existing.name, milestones: milestoneAuditView(existing.milestones) },
+      {
+        name: input.name?.trim() ?? existing.name,
+        milestones: milestoneAuditView(input.milestones ?? existing.milestones),
+      },
+      ["name", "milestones"],
+    );
+    if (changes) {
+      const label = input.name?.trim() ?? existing.name;
+      await recordAudit(tx, {
+        studioId,
+        action: "payment_plan.updated",
+        module: "settings",
+        entityType: "payment_plan",
+        entityId: id,
+        entityLabel: label,
+        summary: `Updated payment plan "${label}"`,
+        changes,
+      });
+    }
   });
 
   const updated = await getPaymentPlan(studioId, id);
@@ -330,14 +472,30 @@ export async function updatePaymentPlan(
 export async function deletePaymentPlan(studioId: number, id: number) {
   const existing = await getPaymentPlan(studioId, id);
   if (!existing) throw new TemplatesServiceError("Payment plan not found.", 404);
-  await db
-    .delete(paymentPlanTemplates)
-    .where(
-      and(
-        eq(paymentPlanTemplates.id, id),
-        eq(paymentPlanTemplates.studioId, studioId),
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(paymentPlanTemplates)
+      .where(
+        and(
+          eq(paymentPlanTemplates.id, id),
+          eq(paymentPlanTemplates.studioId, studioId),
+        ),
+      );
+    await recordAudit(tx, {
+      studioId,
+      action: "payment_plan.deleted",
+      module: "settings",
+      entityType: "payment_plan",
+      entityId: id,
+      entityLabel: existing.name,
+      summary: `Deleted payment plan "${existing.name}"`,
+      changes: diffChanges(
+        { name: existing.name, milestones: milestoneAuditView(existing.milestones) },
+        null,
+        ["name", "milestones"],
       ),
-    );
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -367,12 +525,28 @@ export async function createContract(
   studioId: number,
   input: { name: string; body: string },
 ) {
-  const result = await db.insert(contractTemplates).values({
-    studioId,
-    name: input.name.trim(),
-    body: input.body,
+  const name = input.name.trim();
+  const insertId = await db.transaction(async (tx) => {
+    const result = await tx.insert(contractTemplates).values({
+      studioId,
+      name,
+      body: input.body,
+    });
+    const id = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "contract_template.created",
+      module: "settings",
+      entityType: "contract_template",
+      entityId: id,
+      entityLabel: name,
+      summary: `Created contract template "${name}"`,
+      changes: diffChanges(null, { name }, ["name"]),
+      metadata: { bodyLength: input.body.length },
+    });
+    return id;
   });
-  const created = await getContract(studioId, result[0].insertId);
+  const created = await getContract(studioId, insertId);
   if (!created) throw new TemplatesServiceError("Failed to create contract.", 500);
   return created;
 }
@@ -393,12 +567,31 @@ export async function updateContract(
     throw new TemplatesServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(contractTemplates)
-    .set(updates)
-    .where(
-      and(eq(contractTemplates.id, id), eq(contractTemplates.studioId, studioId)),
-    );
+  await db.transaction(async (tx) => {
+    await tx
+      .update(contractTemplates)
+      .set(updates)
+      .where(
+        and(eq(contractTemplates.id, id), eq(contractTemplates.studioId, studioId)),
+      );
+    const changes = diffChanges(existing, { ...existing, ...updates }, ["name"]);
+    const body =
+      updates.body !== undefined ? bodyChange(existing.body, updates.body) : {};
+    if (changes || Object.keys(body).length > 0) {
+      const label = updates.name ?? existing.name;
+      await recordAudit(tx, {
+        studioId,
+        action: "contract_template.updated",
+        module: "settings",
+        entityType: "contract_template",
+        entityId: id,
+        entityLabel: label,
+        summary: `Updated contract template "${label}"`,
+        changes,
+        metadata: body,
+      });
+    }
+  });
 
   const updated = await getContract(studioId, id);
   if (!updated) throw new TemplatesServiceError("Contract not found.", 404);
@@ -408,11 +601,22 @@ export async function updateContract(
 export async function deleteContract(studioId: number, id: number) {
   const existing = await getContract(studioId, id);
   if (!existing) throw new TemplatesServiceError("Contract not found.", 404);
-  await db
-    .delete(contractTemplates)
-    .where(
-      and(eq(contractTemplates.id, id), eq(contractTemplates.studioId, studioId)),
-    );
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(contractTemplates)
+      .where(
+        and(eq(contractTemplates.id, id), eq(contractTemplates.studioId, studioId)),
+      );
+    await recordAudit(tx, {
+      studioId,
+      action: "contract_template.deleted",
+      module: "settings",
+      entityType: "contract_template",
+      entityId: id,
+      entityLabel: existing.name,
+      summary: `Deleted contract template "${existing.name}"`,
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -532,6 +736,7 @@ export async function createChecklist(
     isDefault?: boolean;
     items?: ChecklistItemInput[];
   },
+  duplicatedFrom?: { id: number; name: string },
 ) {
   const id = await db.transaction(async (tx) => {
     if (input.isDefault) {
@@ -544,6 +749,30 @@ export async function createChecklist(
     });
     const templateId = result[0].insertId;
     await replaceChecklistItems(templateId, input.items ?? [], tx);
+    const name = input.name.trim();
+    await recordAudit(tx, {
+      studioId,
+      action: duplicatedFrom
+        ? "checklist_template.duplicated"
+        : "checklist_template.created",
+      module: "settings",
+      entityType: "checklist_template",
+      entityId: templateId,
+      entityLabel: name,
+      summary: duplicatedFrom
+        ? `Duplicated checklist "${duplicatedFrom.name}" as "${name}"`
+        : `Created checklist template "${name}"`,
+      changes: diffChanges(
+        null,
+        {
+          name,
+          isDefault: input.isDefault ?? false,
+          items: checklistAuditView(input.items ?? []),
+        },
+        ["name", "isDefault", "items"],
+      ),
+      metadata: duplicatedFrom ? { duplicatedFromId: duplicatedFrom.id } : {},
+    });
     return templateId;
   });
 
@@ -598,6 +827,32 @@ export async function updateChecklist(
     if (input.items !== undefined) {
       await replaceChecklistItems(id, input.items, tx);
     }
+    const changes = diffChanges(
+      {
+        name: existing.name,
+        isDefault: existing.isDefault,
+        items: checklistAuditView(existing.items),
+      },
+      {
+        name: updates.name ?? existing.name,
+        isDefault: updates.isDefault ?? existing.isDefault,
+        items: checklistAuditView(input.items ?? existing.items),
+      },
+      ["name", "isDefault", "items"],
+    );
+    if (changes) {
+      const label = updates.name ?? existing.name;
+      await recordAudit(tx, {
+        studioId,
+        action: "checklist_template.updated",
+        module: "settings",
+        entityType: "checklist_template",
+        entityId: id,
+        entityLabel: label,
+        summary: `Updated checklist template "${label}"`,
+        changes,
+      });
+    }
   });
 
   const updated = await getChecklist(studioId, id);
@@ -617,20 +872,36 @@ export async function duplicateChecklist(studioId: number, id: number) {
       phase: item.phase,
       sortOrder: item.sortOrder,
     })),
-  });
+  }, { id: existing.id, name: existing.name });
 }
 
 export async function deleteChecklist(studioId: number, id: number) {
   const existing = await getChecklist(studioId, id);
   if (!existing) throw new TemplatesServiceError("Checklist not found.", 404);
-  await db
-    .delete(checklistTemplates)
-    .where(
-      and(
-        eq(checklistTemplates.id, id),
-        eq(checklistTemplates.studioId, studioId),
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(checklistTemplates)
+      .where(
+        and(
+          eq(checklistTemplates.id, id),
+          eq(checklistTemplates.studioId, studioId),
+        ),
+      );
+    await recordAudit(tx, {
+      studioId,
+      action: "checklist_template.deleted",
+      module: "settings",
+      entityType: "checklist_template",
+      entityId: id,
+      entityLabel: existing.name,
+      summary: `Deleted checklist template "${existing.name}"`,
+      changes: diffChanges(
+        { name: existing.name, items: checklistAuditView(existing.items) },
+        null,
+        ["name", "items"],
       ),
-    );
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -672,24 +943,22 @@ export async function upsertEmailTemplate(
     )
     .limit(1);
 
-  if (existing[0]) {
-    await db
-      .update(emailTemplates)
-      .set({
-        title: input.title.trim(),
-        subject: input.subject.trim(),
-        body: input.body,
-      })
-      .where(eq(emailTemplates.id, existing[0].id));
-  } else {
-    await db.insert(emailTemplates).values({
-      studioId,
-      type,
-      title: input.title.trim(),
-      subject: input.subject.trim(),
-      body: input.body,
-    });
-  }
+  const next = {
+    title: input.title.trim(),
+    subject: input.subject.trim(),
+    body: input.body,
+  };
+  await db.transaction(async (tx) => {
+    if (existing[0]) {
+      await tx
+        .update(emailTemplates)
+        .set(next)
+        .where(eq(emailTemplates.id, existing[0].id));
+    } else {
+      await tx.insert(emailTemplates).values({ studioId, type, ...next });
+    }
+    await auditMessageTemplate(tx, studioId, "email", type, existing[0], next);
+  });
 
   const rows = await db
     .select()
@@ -707,15 +976,25 @@ export async function seedEmailTemplates(studioId: number) {
   const missing = DEFAULT_EMAIL.filter((t) => !have.has(t.type));
 
   if (missing.length > 0) {
-    await db.insert(emailTemplates).values(
-      missing.map((t) => ({
+    await db.transaction(async (tx) => {
+      await tx.insert(emailTemplates).values(
+        missing.map((t) => ({
+          studioId,
+          type: t.type,
+          title: t.title,
+          subject: t.subject,
+          body: t.body,
+        })),
+      );
+      await recordAudit(tx, {
         studioId,
-        type: t.type,
-        title: t.title,
-        subject: t.subject,
-        body: t.body,
-      })),
-    );
+        action: "email_template.defaults_loaded",
+        module: "settings",
+        entityType: "email_template",
+        summary: `Loaded ${missing.length} default email templates`,
+        metadata: { types: missing.map((t) => t.type) },
+      });
+    });
   }
 
   return listEmailTemplates(studioId);
@@ -763,22 +1042,18 @@ export async function upsertWhatsappTemplate(
     )
     .limit(1);
 
-  if (existing[0]) {
-    await db
-      .update(whatsappTemplates)
-      .set({
-        title: input.title.trim(),
-        body: input.body,
-      })
-      .where(eq(whatsappTemplates.id, existing[0].id));
-  } else {
-    await db.insert(whatsappTemplates).values({
-      studioId,
-      type,
-      title: input.title.trim(),
-      body: input.body,
-    });
-  }
+  const next = { title: input.title.trim(), body: input.body };
+  await db.transaction(async (tx) => {
+    if (existing[0]) {
+      await tx
+        .update(whatsappTemplates)
+        .set(next)
+        .where(eq(whatsappTemplates.id, existing[0].id));
+    } else {
+      await tx.insert(whatsappTemplates).values({ studioId, type, ...next });
+    }
+    await auditMessageTemplate(tx, studioId, "whatsapp", type, existing[0], next);
+  });
 
   const rows = await db
     .select()
@@ -799,14 +1074,24 @@ export async function seedWhatsappTemplates(studioId: number) {
   const missing = DEFAULT_WA.filter((t) => !have.has(t.type));
 
   if (missing.length > 0) {
-    await db.insert(whatsappTemplates).values(
-      missing.map((t) => ({
+    await db.transaction(async (tx) => {
+      await tx.insert(whatsappTemplates).values(
+        missing.map((t) => ({
+          studioId,
+          type: t.type,
+          title: t.title,
+          body: t.body,
+        })),
+      );
+      await recordAudit(tx, {
         studioId,
-        type: t.type,
-        title: t.title,
-        body: t.body,
-      })),
-    );
+        action: "whatsapp_template.defaults_loaded",
+        module: "settings",
+        entityType: "whatsapp_template",
+        summary: `Loaded ${missing.length} default WhatsApp templates`,
+        metadata: { types: missing.map((t) => t.type) },
+      });
+    });
   }
 
   return listWhatsappTemplates(studioId);

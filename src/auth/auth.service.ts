@@ -6,6 +6,7 @@ import { studios } from "../db/schema/studios.js";
 import { roles } from "../db/schema/roles.js";
 import { userRoles } from "../db/schema/user_roles.js";
 import { verifyPassword } from "./password.js";
+import { getUserPermissionNames } from "./permission.service.js";
 import {
   accessTokenLifetimeSeconds,
   signAccessToken,
@@ -15,10 +16,34 @@ import {
 } from "./jwt.js";
 import { createUserSession } from "./session.service.js";
 import { verifyTotpCode } from "../lib/totp.js";
+import { recordAudit } from "../audit/audit.service.js";
+
+/** Failed sign-ins are saved outside any transaction so they persist. */
+async function auditLoginFailure(
+  reason: string,
+  details: { email?: string; userId?: number | null; userLabel?: string | null },
+) {
+  try {
+    await recordAudit(db, {
+      studioId: null,
+      actorUserId: details.userId ?? null,
+      actorLabel: details.userLabel ?? details.email ?? null,
+      action: "auth.login_failed",
+      module: "auth",
+      entityType: "user",
+      ...(details.userId ? { entityId: details.userId } : {}),
+      entityLabel: details.email ?? null,
+      summary: `Failed sign-in for ${details.email ?? "unknown user"} (${reason.replace(/_/g, " ")})`,
+      outcome: "FAILURE",
+      metadata: { reason },
+    });
+  } catch (error) {
+    // Never turn a wrong password into a 500; the attempt is still refused.
+    console.error("Audit of failed login could not be saved.", error);
+  }
+}
 
 const NO_STUDIO_MEMBERSHIP = "No studio membership for this account.";
-const PLATFORM_ADMIN_NO_STUDIO =
-  "Platform admin console is not available yet. Sign in with a studio Owner or Admin (Adam or Farhana).";
 
 async function userHasSystemAdminRole(userId: number): Promise<boolean> {
   const rows = await db
@@ -32,12 +57,14 @@ async function userHasSystemAdminRole(userId: number): Promise<boolean> {
   return Boolean(rows[0]);
 }
 
-async function membershipOrThrow(userId: number) {
+/**
+ * Studio membership for login. System Admins may have none: they get a
+ * platform-admin session (null membership) limited to platform routes.
+ */
+async function membershipOrPlatformAdmin(userId: number) {
   const membership = await getPrimaryStudioMembership(userId);
   if (membership) return membership;
-  if (await userHasSystemAdminRole(userId)) {
-    throw new Error(PLATFORM_ADMIN_NO_STUDIO);
-  }
+  if (await userHasSystemAdminRole(userId)) return null;
   throw new Error(NO_STUDIO_MEMBERSHIP);
 }
 
@@ -57,8 +84,9 @@ export interface FullLoginResult {
     phone: string | null;
     status: "ACTIVE" | "INACTIVE";
   };
-  studio: { id: number; name: string; currency: string };
-  access: StudioAccess;
+  studio: { id: number; name: string; currency: string } | null;
+  access: StudioAccess | null;
+  permissions: string[];
 }
 
 export interface TwoFactorChallengeResult {
@@ -69,7 +97,7 @@ export interface TwoFactorChallengeResult {
 /** Issues the real JWT and records the session behind its `sid` claim. */
 async function completeLogin(
   user: LoginUser,
-  membership: NonNullable<Awaited<ReturnType<typeof getPrimaryStudioMembership>>>,
+  membership: Awaited<ReturnType<typeof getPrimaryStudioMembership>>,
   context: LoginContext = {},
 ): Promise<FullLoginResult> {
   const lifetimeSeconds = accessTokenLifetimeSeconds();
@@ -80,10 +108,24 @@ async function completeLogin(
     ipAddress: context.ipAddress ?? null,
   });
 
+  await recordAudit(db, {
+    studioId: membership?.studioId ?? null,
+    actorUserId: user.id,
+    actorLabel: `${user.name} <${user.email}>`,
+    action: "auth.login",
+    module: "auth",
+    entityType: "user",
+    entityId: user.id,
+    entityLabel: user.email,
+    summary: `${user.name} signed in${membership ? "" : " (platform admin)"}${user.totpEnabledAt ? " with 2FA" : ""}`,
+
+  });
+
   const accessToken = signAccessToken({
     userId: user.id,
-    studioId: membership.studioId,
-    access: membership.access,
+    ...(membership
+      ? { studioId: membership.studioId, access: membership.access }
+      : {}),
     sid: sessionId,
   });
 
@@ -96,8 +138,9 @@ async function completeLogin(
       phone: user.phone,
       status: user.status,
     },
-    studio: membership.studio,
-    access: membership.access,
+    studio: membership?.studio ?? null,
+    access: membership?.access ?? null,
+    permissions: await getUserPermissionNames(user.id),
   };
 }
 
@@ -115,20 +158,31 @@ export async function authenticateUser(
   const user = userResult[0];
 
   if (!user) {
+    await auditLoginFailure("unknown_email", { email });
     throw new Error("Invalid email or password.");
   }
 
+  const userLabel = `${user.name} <${user.email}>`;
+
   if (user.status !== "ACTIVE") {
+    await auditLoginFailure("inactive_account", { email, userId: user.id, userLabel });
     throw new Error("User account is inactive.");
   }
 
   const passwordValid = await verifyPassword(password, user.passwordHash);
 
   if (!passwordValid) {
+    await auditLoginFailure("wrong_password", { email, userId: user.id, userLabel });
     throw new Error("Invalid email or password.");
   }
 
-  const membership = await membershipOrThrow(user.id);
+  let membership: Awaited<ReturnType<typeof membershipOrPlatformAdmin>>;
+  try {
+    membership = await membershipOrPlatformAdmin(user.id);
+  } catch (error) {
+    await auditLoginFailure("no_studio_membership", { email, userId: user.id, userLabel });
+    throw error;
+  }
 
   if (user.totpEnabledAt && user.totpSecret) {
     return { requires2fa: true, tempToken: signTwoFactorToken(user.id) };
@@ -166,10 +220,15 @@ export async function completeTwoFactorLogin(
   }
 
   if (!verifyTotpCode(user.totpSecret, user.email, code)) {
+    await auditLoginFailure("wrong_2fa_code", {
+      email: user.email,
+      userId: user.id,
+      userLabel: `${user.name} <${user.email}>`,
+    });
     throw new Error("That code is not valid. Try the next one.");
   }
 
-  const membership = await membershipOrThrow(user.id);
+  const membership = await membershipOrPlatformAdmin(user.id);
 
   return completeLogin(user, membership, context);
 }

@@ -5,6 +5,17 @@ import {
   pricingSavedCalcs,
   pricingTargets,
 } from "../db/schema/pricing.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
+const TARGET_AUDIT_FIELDS = ["jobsPerMonth", "avgPrice", "profitGoal"] as const;
+const SAVED_CALC_AUDIT_FIELDS = [
+  "name",
+  "sellPrice",
+  "directCost",
+  "verdict",
+  "notes",
+  "packageId",
+] as const;
 
 export class PricingServiceError extends Error {
   constructor(
@@ -37,18 +48,39 @@ export async function upsertOpex(
   payload: Record<string, unknown>,
 ) {
   const existing = await getOpex(studioId);
-  if (existing) {
-    await db
-      .update(pricingOpex)
-      .set({ payload })
-      .where(eq(pricingOpex.id, existing.id));
-    return getOpex(studioId);
-  }
-  const result = await db.insert(pricingOpex).values({ studioId, payload });
+  const before = (existing?.payload ?? null) as Record<string, unknown> | null;
+  const keys = [...new Set([...Object.keys(before ?? {}), ...Object.keys(payload)])];
+  const id = await db.transaction(async (tx) => {
+    let rowId: number;
+    if (existing) {
+      await tx
+        .update(pricingOpex)
+        .set({ payload })
+        .where(eq(pricingOpex.id, existing.id));
+      rowId = existing.id;
+    } else {
+      const result = await tx.insert(pricingOpex).values({ studioId, payload });
+      rowId = result[0].insertId;
+    }
+    const changes = diffChanges(before, payload, keys);
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "pricing.opex_updated",
+        module: "pricing",
+        entityType: "pricing_opex",
+        entityId: rowId,
+        entityLabel: "Operating costs",
+        summary: "Updated operating costs",
+        changes,
+      });
+    }
+    return rowId;
+  });
   const rows = await db
     .select()
     .from(pricingOpex)
-    .where(eq(pricingOpex.id, result[0].insertId))
+    .where(eq(pricingOpex.id, id))
     .limit(1);
   return rows[0]!;
 }
@@ -68,27 +100,44 @@ export async function upsertTargets(
   input: { jobsPerMonth: number; avgPrice: string; profitGoal: string },
 ) {
   const existing = await getTargets(studioId);
-  if (existing) {
-    await db
-      .update(pricingTargets)
-      .set({
-        jobsPerMonth: input.jobsPerMonth,
-        avgPrice: input.avgPrice,
-        profitGoal: input.profitGoal,
-      })
-      .where(eq(pricingTargets.id, existing.id));
-    return getTargets(studioId);
-  }
-  const result = await db.insert(pricingTargets).values({
-    studioId,
+  const values = {
     jobsPerMonth: input.jobsPerMonth,
     avgPrice: input.avgPrice,
     profitGoal: input.profitGoal,
+  };
+  const id = await db.transaction(async (tx) => {
+    let rowId: number;
+    if (existing) {
+      await tx
+        .update(pricingTargets)
+        .set(values)
+        .where(eq(pricingTargets.id, existing.id));
+      rowId = existing.id;
+    } else {
+      const result = await tx
+        .insert(pricingTargets)
+        .values({ studioId, ...values });
+      rowId = result[0].insertId;
+    }
+    const changes = diffChanges(existing, values, TARGET_AUDIT_FIELDS);
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "pricing.targets_updated",
+        module: "pricing",
+        entityType: "pricing_targets",
+        entityId: rowId,
+        entityLabel: "Monthly targets",
+        summary: "Updated monthly pricing targets",
+        changes,
+      });
+    }
+    return rowId;
   });
   const rows = await db
     .select()
     .from(pricingTargets)
-    .where(eq(pricingTargets.id, result[0].insertId))
+    .where(eq(pricingTargets.id, id))
     .limit(1);
   return rows[0]!;
 }
@@ -126,7 +175,7 @@ export async function createSavedCalc(
     packageId?: number | null;
   },
 ) {
-  const result = await db.insert(pricingSavedCalcs).values({
+  const values = {
     studioId,
     name: input.name.trim(),
     sellPrice: input.sellPrice,
@@ -134,8 +183,23 @@ export async function createSavedCalc(
     verdict: emptyToNull(input.verdict),
     notes: emptyToNull(input.notes),
     packageId: input.packageId ?? null,
+  };
+  const insertId = await db.transaction(async (tx) => {
+    const result = await tx.insert(pricingSavedCalcs).values(values);
+    const id = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "pricing_calc.created",
+      module: "pricing",
+      entityType: "pricing_calc",
+      entityId: id,
+      entityLabel: values.name,
+      summary: `Saved price calculation "${values.name}"`,
+      changes: diffChanges(null, values, SAVED_CALC_AUDIT_FIELDS),
+    });
+    return id;
   });
-  const created = await getSavedCalc(studioId, result[0].insertId);
+  const created = await getSavedCalc(studioId, insertId);
   if (!created) throw new PricingServiceError("Failed to save calculation.", 500);
   return created;
 }
@@ -167,15 +231,35 @@ export async function updateSavedCalc(
     throw new PricingServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(pricingSavedCalcs)
-    .set(updates)
-    .where(
-      and(
-        eq(pricingSavedCalcs.id, id),
-        eq(pricingSavedCalcs.studioId, studioId),
-      ),
+  await db.transaction(async (tx) => {
+    await tx
+      .update(pricingSavedCalcs)
+      .set(updates)
+      .where(
+        and(
+          eq(pricingSavedCalcs.id, id),
+          eq(pricingSavedCalcs.studioId, studioId),
+        ),
+      );
+    const changes = diffChanges(
+      existing,
+      { ...existing, ...updates },
+      SAVED_CALC_AUDIT_FIELDS,
     );
+    if (changes) {
+      const label = updates.name ?? existing.name;
+      await recordAudit(tx, {
+        studioId,
+        action: "pricing_calc.updated",
+        module: "pricing",
+        entityType: "pricing_calc",
+        entityId: id,
+        entityLabel: label,
+        summary: `Updated price calculation "${label}"`,
+        changes,
+      });
+    }
+  });
 
   const updated = await getSavedCalc(studioId, id);
   if (!updated) throw new PricingServiceError("Saved calculation not found.", 404);
@@ -185,14 +269,26 @@ export async function updateSavedCalc(
 export async function deleteSavedCalc(studioId: number, id: number) {
   const existing = await getSavedCalc(studioId, id);
   if (!existing) throw new PricingServiceError("Saved calculation not found.", 404);
-  await db
-    .delete(pricingSavedCalcs)
-    .where(
-      and(
-        eq(pricingSavedCalcs.id, id),
-        eq(pricingSavedCalcs.studioId, studioId),
-      ),
-    );
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(pricingSavedCalcs)
+      .where(
+        and(
+          eq(pricingSavedCalcs.id, id),
+          eq(pricingSavedCalcs.studioId, studioId),
+        ),
+      );
+    await recordAudit(tx, {
+      studioId,
+      action: "pricing_calc.deleted",
+      module: "pricing",
+      entityType: "pricing_calc",
+      entityId: id,
+      entityLabel: existing.name,
+      summary: `Deleted price calculation "${existing.name}"`,
+      changes: diffChanges(existing, null, SAVED_CALC_AUDIT_FIELDS),
+    });
+  });
   return { id, deleted: true as const };
 }
 

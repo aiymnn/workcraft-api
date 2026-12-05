@@ -31,6 +31,7 @@ import {
   type MilestoneInput,
 } from "./money.service.js";
 import { createJobActivity } from "./job-activity.service.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
 
 export class QuotationServiceError extends Error {
   constructor(
@@ -498,6 +499,41 @@ export async function listQuotations(params: {
   };
 }
 
+type QuotationSnapshot = NonNullable<Awaited<ReturnType<typeof getQuotation>>>;
+
+/** Fields shown in the audit trail; nested lists are summarised as counts. */
+function quotationAuditFields(quote: QuotationSnapshot) {
+  return {
+    clientId: quote.clientId,
+    jobId: quote.jobId,
+    status: quote.status,
+    currency: quote.currency,
+    intro: quote.intro,
+    notes: quote.notes,
+    leadSourceItemId: quote.leadSourceItemId,
+    totalAmount: quote.totalAmount,
+    lineItemCount: quote.lineItems.length,
+    sessionCount: quote.sessions.length,
+    paymentRowCount: quote.paymentRows.length,
+    contractCount: quote.contracts.length,
+  };
+}
+
+const QUOTATION_AUDIT_FIELDS = [
+  "clientId",
+  "jobId",
+  "status",
+  "currency",
+  "intro",
+  "notes",
+  "leadSourceItemId",
+  "totalAmount",
+  "lineItemCount",
+  "sessionCount",
+  "paymentRowCount",
+  "contractCount",
+] as const;
+
 export async function getQuotation(studioId: number, id: number) {
   const rows = await db
     .select({
@@ -592,6 +628,22 @@ export async function createQuotation(
       },
       tx,
     );
+
+    await recordAudit(tx, {
+      studioId,
+      action: "quotation.created",
+      module: "quotations",
+      entityType: "quotation",
+      entityId: id,
+      entityLabel: allocated.number,
+      summary: `Created quotation ${allocated.number} (total ${totalAmount})`,
+      metadata: {
+        clientId: input.clientId,
+        status: input.status ?? "DRAFT",
+        lineItemCount: lineItems.length,
+        sessionCount: input.sessions?.length ?? 0,
+      },
+    });
     return id;
   });
 
@@ -687,12 +739,40 @@ export async function updateQuotation(
         tx,
       );
     }
+
+    const before = quotationAuditFields(existing);
+    const after = {
+      ...before,
+      ...headerUpdates,
+      ...(input.lineItems !== undefined ? { lineItemCount: input.lineItems.length } : {}),
+      ...(input.sessions !== undefined ? { sessionCount: input.sessions.length } : {}),
+      ...(input.paymentRows !== undefined
+        ? { paymentRowCount: input.paymentRows.length }
+        : {}),
+      ...(input.contracts !== undefined ? { contractCount: input.contracts.length } : {}),
+    };
+    const changes = diffChanges(before, after, QUOTATION_AUDIT_FIELDS);
+    if (changes || hasNested) {
+      await recordAudit(tx, {
+        studioId,
+        action: "quotation.updated",
+        module: "quotations",
+        entityType: "quotation",
+        entityId: id,
+        entityLabel: existing.number,
+        summary: changes?.status
+          ? `Changed quotation ${existing.number} status to ${String(changes.status.to)}`
+          : `Updated quotation ${existing.number}`,
+        changes,
+      });
+    }
   });
 
   const updated = await getQuotation(studioId, id);
   if (!updated) {
     throw new QuotationServiceError("Quotation not found.", 404);
   }
+
   return updated;
 }
 
@@ -719,9 +799,21 @@ export async function deleteQuotation(studioId: number, id: number) {
     );
   }
 
-  await db
-    .delete(quotations)
-    .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(quotations)
+      .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "quotation.deleted",
+      module: "quotations",
+      entityType: "quotation",
+      entityId: id,
+      entityLabel: existing.number,
+      summary: `Deleted quotation ${existing.number}`,
+      changes: diffChanges(quotationAuditFields(existing), null, QUOTATION_AUDIT_FIELDS),
+    });
+  });
 
   return { id, deleted: true as const };
 }
@@ -760,11 +852,26 @@ export async function issueQuotationBookingLink(
 
   let token = quote.publicToken;
   if (!token || options.rotate === true) {
+    const rotated = Boolean(token);
     token = randomBytes(24).toString("base64url");
-    await db
-      .update(quotations)
-      .set({ publicToken: token })
-      .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
+    await db.transaction(async (tx) => {
+      await tx
+        .update(quotations)
+        .set({ publicToken: token })
+        .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
+      await recordAudit(tx, {
+        studioId,
+        action: "quotation.booking_link_issued",
+        module: "quotations",
+        entityType: "quotation",
+        entityId: id,
+        entityLabel: quote.number,
+        summary: rotated
+          ? `Replaced the booking link for ${quote.number} (old link stops working)`
+          : `Created a booking link for ${quote.number}`,
+        metadata: { rotated },
+      });
+    });
   }
 
   return {
@@ -1086,6 +1193,25 @@ export async function convertQuotationToJob(
             and(eq(quotations.id, id), eq(quotations.studioId, studioId)),
           );
       }
+
+      await recordAudit(tx, {
+        studioId,
+        action: "quotation.converted",
+        module: "quotations",
+        entityType: "quotation",
+        entityId: id,
+        entityLabel: quote.number,
+        summary: `Converted quotation ${quote.number} into job ${formatJobNumber(newJobId)} with a draft invoice`,
+        changes:
+          quote.status !== "ACCEPTED"
+            ? { status: { from: quote.status, to: "ACCEPTED" } }
+            : null,
+        metadata: {
+          jobId: newJobId,
+          sessionCount: plannedSessions.length,
+          contractCount: quote.contracts.length,
+        },
+      });
 
       return newJobId;
     });

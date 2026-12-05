@@ -7,6 +7,7 @@ import {
   SettingsServiceError,
   getStudioSettings,
 } from "./settings.service.js";
+import { recordAudit } from "../audit/audit.service.js";
 
 const logosDir = path.join(process.cwd(), "uploads", "logos");
 
@@ -63,7 +64,19 @@ export async function uploadStudioLogo(
     }
   }
 
-  await db.update(studios).set({ logoUrl }).where(eq(studios.id, studioId));
+  await db.transaction(async (tx) => {
+    await tx.update(studios).set({ logoUrl }).where(eq(studios.id, studioId));
+    await recordAudit(tx, {
+      studioId,
+      action: "studio.logo_uploaded",
+      module: "settings",
+      entityType: "studio",
+      entityId: studioId,
+      summary: previous ? "Replaced the studio logo" : "Uploaded a studio logo",
+      changes: { logoUrl: { from: previous ?? null, to: logoUrl } },
+      metadata: { mimetype: file.mimetype, size: file.size },
+    });
+  });
   return getStudioSettings(studioId);
 }
 
@@ -84,9 +97,22 @@ export async function clearStudioLogo(studioId: number) {
       }
     }
   }
-  await db
-    .update(studios)
-    .set({ logoUrl: null })
-    .where(eq(studios.id, studioId));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(studios)
+      .set({ logoUrl: null })
+      .where(eq(studios.id, studioId));
+    if (previous) {
+      await recordAudit(tx, {
+        studioId,
+        action: "studio.logo_removed",
+        module: "settings",
+        entityType: "studio",
+        entityId: studioId,
+        summary: "Removed the studio logo",
+        changes: { logoUrl: { from: previous, to: null } },
+      });
+    }
+  });
   return getStudioSettings(studioId);
 }

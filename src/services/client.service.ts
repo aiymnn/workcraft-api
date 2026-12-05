@@ -15,6 +15,27 @@ import { db } from "../db/database.js";
 import { clients } from "../db/schema/clients.js";
 import { jobs, jobSessions } from "../db/schema/jobs.js";
 import { payments } from "../db/schema/money.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
+/** Client fields shown in the audit trail. ID numbers (NRIC/SSM, TIN) are only flagged, never stored. */
+const CLIENT_AUDIT_FIELDS = [
+  "name",
+  "phone",
+  "email",
+  "socialHandle",
+  "address",
+  "whatsappConsent",
+] as const;
+const CLIENT_ID_FIELDS = ["nricOrSsm", "tin"] as const;
+
+function changedIdFields(
+  before: Record<string, unknown> | null,
+  after: Record<string, unknown> | null,
+) {
+  return CLIENT_ID_FIELDS.filter(
+    (field) => (before?.[field] ?? null) !== (after?.[field] ?? null),
+  );
+}
 
 export class ClientServiceError extends Error {
   constructor(
@@ -211,7 +232,7 @@ export async function createClient(
 
   const email = emptyToNull(input.email);
 
-  const result = await db.insert(clients).values({
+  const values = {
     studioId,
     name,
     phone: emptyToNull(input.phone),
@@ -221,9 +242,26 @@ export async function createClient(
     socialHandle: emptyToNull(input.socialHandle),
     address: emptyToNull(input.address),
     whatsappConsent: input.whatsappConsent ?? false,
+  };
+  const insertId = await db.transaction(async (tx) => {
+    const result = await tx.insert(clients).values(values);
+    const id = result[0].insertId;
+    const idFields = changedIdFields(null, values);
+    await recordAudit(tx, {
+      studioId,
+      action: "client.created",
+      module: "clients",
+      entityType: "client",
+      entityId: id,
+      entityLabel: name,
+      summary: `Added client ${name}`,
+      changes: diffChanges(null, values, CLIENT_AUDIT_FIELDS),
+      metadata: idFields.length > 0 ? { idFieldsSet: idFields } : {},
+    });
+    return id;
   });
 
-  const created = await getClient(studioId, result[0].insertId);
+  const created = await getClient(studioId, insertId);
   if (!created) {
     throw new ClientServiceError("Failed to create client.", 500);
   }
@@ -271,10 +309,28 @@ export async function updateClient(
     throw new ClientServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(clients)
-    .set(updates)
-    .where(and(eq(clients.id, id), eq(clients.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(clients)
+      .set(updates)
+      .where(and(eq(clients.id, id), eq(clients.studioId, studioId)));
+    const after = { ...existing, ...updates };
+    const changes = diffChanges(existing, after, CLIENT_AUDIT_FIELDS);
+    const idFields = changedIdFields(existing, after);
+    if (changes || idFields.length > 0) {
+      await recordAudit(tx, {
+        studioId,
+        action: "client.updated",
+        module: "clients",
+        entityType: "client",
+        entityId: id,
+        entityLabel: after.name,
+        summary: `Updated client ${after.name}`,
+        changes,
+        metadata: idFields.length > 0 ? { idFieldsChanged: idFields } : {},
+      });
+    }
+  });
 
   const updated = await getClient(studioId, id);
   if (!updated) throw new ClientServiceError("Client not found.", 404);
@@ -290,10 +346,21 @@ export async function softDeleteClient(studioId: number, id: number) {
     return existing;
   }
 
-  await db
-    .update(clients)
-    .set({ retiredAt: new Date() })
-    .where(and(eq(clients.id, id), eq(clients.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(clients)
+      .set({ retiredAt: new Date() })
+      .where(and(eq(clients.id, id), eq(clients.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "client.archived",
+      module: "clients",
+      entityType: "client",
+      entityId: id,
+      entityLabel: existing.name,
+      summary: `Archived client ${existing.name}`,
+    });
+  });
 
   const updated = await getClient(studioId, id);
   if (!updated) throw new ClientServiceError("Client not found.", 404);

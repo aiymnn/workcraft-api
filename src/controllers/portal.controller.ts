@@ -8,6 +8,8 @@ import {
   issuePortalToken,
 } from "../services/portal.service.js";
 import { getPortalInvoicePdf } from "../services/invoice-share.service.js";
+import { recordAudit } from "../audit/audit.service.js";
+import { db } from "../db/database.js";
 
 function requireStudioId(req: AuthenticatedRequest, res: Response): number | null {
   if (!req.studioId) {
@@ -32,6 +34,15 @@ export async function issuePortalTokenController(
       req.body.jobId,
       req.body.expiresAt,
     );
+    await recordAudit(db, {
+      studioId,
+      action: "portal_link.issued",
+      module: "jobs",
+      entityType: "job",
+      entityId: result.jobId,
+      summary: `Created a client portal link for job #${result.jobId}${result.expiresAt ? ` (expires ${result.expiresAt.toISOString().slice(0, 10)})` : ""}`,
+      metadata: { expiresAt: result.expiresAt },
+    });
     return res.status(201).json({ status: "success", data: result });
   } catch (error) {
     if (error instanceof MoneyServiceError) {

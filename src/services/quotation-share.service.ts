@@ -21,6 +21,7 @@ import {
   getEmailTemplate,
   getWhatsappTemplate,
 } from "./settings-templates.service.js";
+import { recordAudit } from "../audit/audit.service.js";
 
 const FALLBACK_EMAIL_SUBJECT = "Your quotation {quote_number} from {studio}";
 const FALLBACK_EMAIL_BODY =
@@ -134,6 +135,21 @@ export async function buildQuotationShareMessage(
       ? await markQuotationSent(studioId, quotation)
       : quotation.status;
 
+  await recordAudit(db, {
+    studioId,
+    action: "quotation.shared",
+    module: "quotations",
+    entityType: "quotation",
+    entityId: quotation.id,
+    entityLabel: quotation.number,
+    summary: `Prepared a ${channel === "email" ? "email" : "WhatsApp"} share message for ${quotation.number}`,
+    changes:
+      status !== quotation.status
+        ? { status: { from: quotation.status, to: status } }
+        : null,
+    metadata: { channel },
+  });
+
   return {
     quotationId: quotation.id,
     number: quotation.number,
@@ -207,6 +223,21 @@ export async function sendQuotationEmail(
   const status = shouldMarkSent
     ? await markQuotationSent(studioId, quotation)
     : quotation.status;
+
+  await recordAudit(db, {
+    studioId,
+    action: "quotation.emailed",
+    module: "quotations",
+    entityType: "quotation",
+    entityId: quotation.id,
+    entityLabel: quotation.number,
+    summary: `Emailed quotation ${quotation.number} to ${to}`,
+    changes:
+      status !== quotation.status
+        ? { status: { from: quotation.status, to: status } }
+        : null,
+    metadata: { to, attachedPdf: input.attachPdf === true },
+  });
 
   return {
     quotationId: quotation.id,

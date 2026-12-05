@@ -5,8 +5,9 @@ export type StudioAccess = "OWNER" | "ADMIN" | "MEMBER";
 
 export interface AuthTokenPayload {
   userId: number;
-  studioId: number;
-  access: StudioAccess;
+  /** Absent on platform-admin tokens (System Admin without a studio). */
+  studioId?: number;
+  access?: StudioAccess;
   /** Session id claim; present on tokens issued with a `user_sessions` row. */
   sid?: string;
 }
@@ -21,8 +22,8 @@ export function signAccessToken(payload: AuthTokenPayload): string {
   return jwt.sign(
     {
       userId: payload.userId,
-      studioId: payload.studioId,
-      access: payload.access,
+      ...(payload.studioId !== undefined ? { studioId: payload.studioId } : {}),
+      ...(payload.access !== undefined ? { access: payload.access } : {}),
       ...(payload.sid !== undefined ? { sid: payload.sid } : {}),
     },
     env.JWT_SECRET,
@@ -37,13 +38,21 @@ export function verifyAccessToken(token: string): AuthTokenPayload {
     typeof payload !== "object" ||
     payload === null ||
     !("userId" in payload) ||
-    typeof payload.userId !== "number" ||
-    !("studioId" in payload) ||
-    typeof payload.studioId !== "number" ||
-    !("access" in payload) ||
-    (payload.access !== "OWNER" &&
-      payload.access !== "ADMIN" &&
-      payload.access !== "MEMBER")
+    typeof payload.userId !== "number"
+  ) {
+    throw new Error("Invalid authentication token.");
+  }
+
+  // Studio claims are all-or-nothing: platform-admin tokens carry neither.
+  const hasStudio = "studioId" in payload || "access" in payload;
+  if (
+    hasStudio &&
+    (!("studioId" in payload) ||
+      typeof payload.studioId !== "number" ||
+      !("access" in payload) ||
+      (payload.access !== "OWNER" &&
+        payload.access !== "ADMIN" &&
+        payload.access !== "MEMBER"))
   ) {
     throw new Error("Invalid authentication token.");
   }
@@ -53,8 +62,12 @@ export function verifyAccessToken(token: string): AuthTokenPayload {
 
   return {
     userId: payload.userId,
-    studioId: payload.studioId,
-    access: payload.access,
+    ...(hasStudio
+      ? {
+          studioId: payload.studioId as number,
+          access: payload.access as StudioAccess,
+        }
+      : {}),
     ...(sid !== undefined ? { sid } : {}),
   };
 }

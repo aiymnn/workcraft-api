@@ -22,6 +22,7 @@ import {
   getWhatsappTemplate,
 } from "./settings-templates.service.js";
 import { createJobActivity } from "./job-activity.service.js";
+import { recordAudit } from "../audit/audit.service.js";
 
 const FALLBACK_EMAIL_SUBJECT = "Invoice {invoice_number} from {studio}";
 const FALLBACK_EMAIL_BODY =
@@ -147,6 +148,34 @@ function withLink(body: string, link: string) {
   return body.includes(link) ? body : `${body.trimEnd()}\n\n${link}`;
 }
 
+/** Audit for share/email: the portal token and message text are not stored. */
+async function auditInvoiceSent(
+  studioId: number,
+  context: InvoiceContext,
+  details: {
+    action: "invoice.shared" | "invoice.emailed";
+    summary: string;
+    status: string;
+    metadata: Record<string, unknown>;
+  },
+) {
+  const label = context.invoice.number ?? `Invoice #${context.invoice.id}`;
+  await recordAudit(db, {
+    studioId,
+    action: details.action,
+    module: "money",
+    entityType: "invoice",
+    entityId: context.invoice.id,
+    entityLabel: label,
+    summary: details.summary.replace("{invoice}", label),
+    changes:
+      details.status !== context.invoice.status
+        ? { status: { from: context.invoice.status, to: details.status } }
+        : null,
+    metadata: details.metadata,
+  });
+}
+
 /** Sending an invoice moves a draft to SENT; PAID / VOID are left alone. */
 async function markInvoiceSent(studioId: number, context: InvoiceContext) {
   if (context.invoice.status !== "DRAFT") return context.invoice.status;
@@ -192,6 +221,13 @@ export async function buildInvoiceShareMessage(
     options.markSent === true
       ? await markInvoiceSent(studioId, context)
       : context.invoice.status;
+
+  await auditInvoiceSent(studioId, context, {
+    action: "invoice.shared",
+    summary: `Prepared a ${channel === "email" ? "email" : "WhatsApp"} share message for {invoice}`,
+    status,
+    metadata: { channel, client: context.client.name },
+  });
 
   await createJobActivity(studioId, context.job.id, {
     channel: "WHATSAPP",
@@ -273,6 +309,13 @@ export async function sendInvoiceEmail(
   const status = shouldMarkSent
     ? await markInvoiceSent(studioId, context)
     : context.invoice.status;
+
+  await auditInvoiceSent(studioId, context, {
+    action: "invoice.emailed",
+    summary: `Emailed {invoice} to ${to}`,
+    status,
+    metadata: { to, attachedPdf: input.attachPdf === true },
+  });
 
   await createJobActivity(studioId, context.job.id, {
     channel: "EMAIL",

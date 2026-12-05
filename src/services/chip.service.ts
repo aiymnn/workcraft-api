@@ -15,6 +15,7 @@ import {
 } from "../lib/chip.js";
 import { MoneyServiceError } from "./money.service.js";
 import { resolvePortalToken } from "./portal.service.js";
+import { recordAudit } from "../audit/audit.service.js";
 
 function toAmount(value: string | null | undefined) {
   const amount = Number(value ?? 0);
@@ -120,6 +121,20 @@ export async function createPortalCheckout(
     failureRedirect: portalUrl,
   });
 
+  await recordAudit(db, {
+    studioId: portal.studioId,
+    actorType: "CLIENT",
+    actorUserId: null,
+    actorLabel: `${clientRows[0]?.name ?? "Client"} (client portal)`,
+    action: "payment.checkout_started",
+    module: "money",
+    entityType: "invoice",
+    entityId: invoice.id,
+    entityLabel: invoice.number,
+    summary: `Client started online payment of ${amount.toFixed(2)} for ${invoice.number ?? `invoice #${invoice.id}`}`,
+    metadata: { amount: amount.toFixed(2), milestoneId: input.milestoneId ?? null },
+  });
+
   return { checkoutUrl: purchase.checkoutUrl, amount: amount.toFixed(2) };
 }
 
@@ -158,6 +173,20 @@ export async function handleChipWebhook(
     throw new MoneyServiceError("Online payments are not configured.", 503);
   }
   if (!verifyChipSignature(rawBody, signature)) {
+    try {
+      await recordAudit(db, {
+        studioId: null,
+        actorType: "WEBHOOK",
+        actorUserId: null,
+        actorLabel: "CHIP webhook",
+        action: "payment.webhook_rejected",
+        module: "money",
+        summary: "Rejected a CHIP payment callback with an invalid signature",
+        outcome: "FAILURE",
+      });
+    } catch (error) {
+      console.error("Audit of rejected webhook could not be saved.", error);
+    }
     throw new MoneyServiceError("Invalid webhook signature.", 401);
   }
 
@@ -257,6 +286,22 @@ export async function handleChipWebhook(
       .update(invoices)
       .set({ status: "PAID" })
       .where(eq(invoices.id, invoice.id));
+  }
+
+  if (settled > 0) {
+    await recordAudit(db, {
+      studioId: reference.studioId,
+      actorType: "WEBHOOK",
+      actorUserId: null,
+      actorLabel: "CHIP online payment",
+      action: "payment.received_online",
+      module: "money",
+      entityType: "invoice",
+      entityId: invoice.id,
+      entityLabel: invoice.number,
+      summary: `Online payment received for ${invoice.number ?? `invoice #${invoice.id}`} (${settled} milestone(s) marked paid${reference.milestoneId ? "" : ", invoice marked PAID"})`,
+      metadata: { eventId: key, settledMilestones: settled },
+    });
   }
 
   return { received: true, duplicate: false, settled: settled > 0 };

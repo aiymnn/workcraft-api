@@ -4,11 +4,12 @@ import {
   type StudioAccess,
 } from "./jwt.js";
 import { isSessionActive } from "./session.service.js";
+import { setAuditActor } from "../audit/audit-context.js";
 
 export interface AuthenticatedRequest extends Request {
   userId?: number;
-  studioId?: number;
-  studioAccess?: StudioAccess;
+  studioId?: number | undefined;
+  studioAccess?: StudioAccess | undefined;
   sessionId?: string;
 }
 
@@ -72,6 +73,7 @@ export async function requireAuth(
   req.userId = payload.userId;
   req.studioId = payload.studioId;
   req.studioAccess = payload.access;
+  setAuditActor({ userId: payload.userId, studioId: payload.studioId });
 
   next();
 }

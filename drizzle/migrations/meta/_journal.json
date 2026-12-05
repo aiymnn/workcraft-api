@@ -71,6 +71,13 @@
       "when": 1796432714244,
       "tag": "0009_ops_gaps_invoice_crew_equipment_google",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "5",
+      "when": 1796478336492,
+      "tag": "0010_add_audit_log",
+      "breakpoints": true
     }
   ]
 }
