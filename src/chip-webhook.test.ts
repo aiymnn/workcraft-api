@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import request from "supertest";
+import { studioOwnerCredentials } from "./test-support/studio-owner.js";
 
 // env.ts reads process.env on import, so the credentials must exist first.
 process.env.CHIP_BRAND_ID = "test-brand";
@@ -19,8 +20,7 @@ function sign(body: string) {
 }
 
 describe("CHIP webhook (stubbed credentials)", () => {
-  const email = process.env.SYSTEM_ADMIN_EMAIL?.trim().toLowerCase();
-  const password = process.env.SYSTEM_ADMIN_PASSWORD;
+  const { email, password } = studioOwnerCredentials();
 
   it("settles the referenced milestone once and ignores retries", async () => {
     expect(email).toBeTruthy();

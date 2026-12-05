@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import request from "supertest";
 import app from "./app.js";
+import { studioOwnerCredentials } from "./test-support/studio-owner.js";
 
 describe("API health", () => {
   it("returns API health", async () => {
@@ -19,13 +20,38 @@ describe("API health", () => {
   });
 });
 
-describe("Slice 1 studio APIs", () => {
+describe("System Admin (platform only)", () => {
   const email = process.env.SYSTEM_ADMIN_EMAIL?.trim().toLowerCase();
   const password = process.env.SYSTEM_ADMIN_PASSWORD;
 
+  it.skipIf(!email || !password)(
+    "signs in without a studio, is refused studio APIs, can use platform and audit APIs",
+    async () => {
+      const login = await request(app)
+        .post("/api/auth/login")
+        .send({ email, password });
+      expect(login.status).toBe(200);
+      expect(login.body.data.studio).toBeNull();
+      expect(login.body.data.access).toBeNull();
+      const auth = { Authorization: `Bearer ${login.body.data.accessToken}` };
+
+      const clients = await request(app).get("/api/clients").set(auth);
+      expect(clients.status).toBe(403);
+
+      const users = await request(app).get("/api/platform/users").set(auth);
+      expect(users.status).toBe(200);
+
+      const audit = await request(app).get("/api/audit?limit=5").set(auth);
+      expect(audit.status).toBe(200);
+      expect(audit.body.status).toBe("success");
+    },
+  );
+});
+
+describe("Slice 1 studio APIs", () => {
+  const { email, password } = studioOwnerCredentials();
+
   it("login → me includes studio; clients and settings respond", async () => {
-    expect(email, "SYSTEM_ADMIN_EMAIL required for smoke").toBeTruthy();
-    expect(password, "SYSTEM_ADMIN_PASSWORD required for smoke").toBeTruthy();
 
     const login = await request(app).post("/api/auth/login").send({
       email,
@@ -401,8 +427,20 @@ describe("Slice 1 studio APIs", () => {
     const lostQuote = await request(app)
       .post("/api/quotations")
       .set(auth)
-      .send({ clientId: lostClientId, status: "LOST" });
+      .send({ clientId: lostClientId });
     const lostQuoteId = lostQuote.body.data.quotation.id as number;
+
+    // Link issued while the quote is still open, then the quote is lost.
+    const lostLink = await request(app)
+      .post(`/api/quotations/${lostQuoteId}/booking-link`)
+      .set(auth)
+      .send({});
+    expect(lostLink.status).toBe(201);
+    const markedLost = await request(app)
+      .patch(`/api/quotations/${lostQuoteId}`)
+      .set(auth)
+      .send({ status: "LOST" });
+    expect(markedLost.status).toBe(200);
 
     const rejected = await request(app)
       .post(`/api/quotations/${lostQuoteId}/convert`)
@@ -410,11 +448,12 @@ describe("Slice 1 studio APIs", () => {
       .send({});
     expect(rejected.status).toBe(409);
 
-    const lostLink = await request(app)
+    // A lost quote cannot get a new booking link.
+    const refusedLink = await request(app)
       .post(`/api/quotations/${lostQuoteId}/booking-link`)
       .set(auth)
       .send({});
-    expect(lostLink.status).toBe(201);
+    expect(refusedLink.status).toBe(409);
     const lostPublic = await request(app).get(
       `/api/public/quotations/${lostLink.body.data.token}`,
     );
