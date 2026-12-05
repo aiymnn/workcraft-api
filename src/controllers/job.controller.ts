@@ -4,13 +4,19 @@ import {
   JobServiceError,
   createJob,
   deleteJob,
+  deleteJobSession,
   getJob,
   listJobs,
   patchChecklistItem,
   patchDeliverable,
+  replaceJobSessionCrew,
   updateJob,
 } from "../services/job.service.js";
 import { listJobActivity } from "../services/job-activity.service.js";
+import {
+  MoneyServiceError,
+  markCrewPayoutPaid,
+} from "../services/money.service.js";
 import { jobStatuses } from "../schemas/job.schema.js";
 
 function requireStudioId(req: AuthenticatedRequest, res: Response): number | null {
@@ -38,7 +44,7 @@ function parseId(value: unknown): number | null {
 }
 
 function handleError(error: unknown, res: Response, fallback: string) {
-  if (error instanceof JobServiceError) {
+  if (error instanceof JobServiceError || error instanceof MoneyServiceError) {
     return res.status(error.statusCode).json({
       status: "error",
       message: error.message,
@@ -167,6 +173,79 @@ export async function deleteJobController(req: AuthenticatedRequest, res: Respon
     return res.status(200).json({ status: "success", data: result });
   } catch (error) {
     return handleError(error, res, "Unable to delete job.");
+  }
+}
+
+export async function deleteJobSessionController(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    const studioId = requireStudioId(req, res);
+    if (studioId === null) return;
+    const jobId = parseId(req.params.id);
+    const sessionId = parseId(req.params.sessionId);
+    if (jobId === null || sessionId === null) {
+      return res.status(400).json({ status: "error", message: "Invalid id." });
+    }
+    const job = await deleteJobSession(studioId, jobId, sessionId);
+    return res.status(200).json({ status: "success", data: { job } });
+  } catch (error) {
+    return handleError(error, res, "Unable to delete session.");
+  }
+}
+
+export async function replaceSessionCrewController(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    const studioId = requireStudioId(req, res);
+    if (studioId === null) return;
+    const jobId = parseId(req.params.id);
+    const sessionId = parseId(req.params.sessionId);
+    if (jobId === null || sessionId === null) {
+      return res.status(400).json({ status: "error", message: "Invalid id." });
+    }
+    const job = await replaceJobSessionCrew(studioId, jobId, sessionId, {
+      crew: req.body.crew ?? [],
+      applyToAll: req.body.applyToAll === true,
+    });
+    return res.status(200).json({ status: "success", data: { job } });
+  } catch (error) {
+    return handleError(error, res, "Unable to save session crew.");
+  }
+}
+
+export async function markJobCrewPaidController(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    const studioId = requireStudioId(req, res);
+    if (studioId === null) return;
+    const jobId = parseId(req.params.id);
+    const sessionCrewId = parseId(req.params.sessionCrewId);
+    if (jobId === null || sessionCrewId === null) {
+      return res.status(400).json({ status: "error", message: "Invalid id." });
+    }
+    const job = await getJob(studioId, jobId);
+    if (!job) {
+      return res.status(404).json({ status: "error", message: "Job not found." });
+    }
+    const onJob = job.sessions.some((session) =>
+      session.crew.some((row) => row.id === sessionCrewId),
+    );
+    if (!onJob) {
+      return res.status(404).json({
+        status: "error",
+        message: "Crew assignment not found on this job.",
+      });
+    }
+    const result = await markCrewPayoutPaid(studioId, sessionCrewId);
+    return res.status(200).json({ status: "success", data: result });
+  } catch (error) {
+    return handleError(error, res, "Unable to mark crew payout paid.");
   }
 }
 

@@ -6,16 +6,20 @@ import {
   createJobSchema,
   patchChecklistItemSchema,
   patchDeliverableSchema,
+  replaceSessionCrewSchema,
   updateJobSchema,
 } from "../schemas/job.schema.js";
 import {
   createJobController,
   deleteJobController,
+  deleteJobSessionController,
   getJobController,
   listJobActivityController,
   listJobsController,
+  markJobCrewPaidController,
   patchChecklistItemController,
   patchDeliverableController,
+  replaceSessionCrewController,
   updateJobController,
 } from "../controllers/job.controller.js";
 
@@ -46,6 +50,22 @@ router.delete(
   "/:id",
   requirePermission("jobs.delete"),
   deleteJobController,
+);
+router.put(
+  "/:id/sessions/:sessionId/crew",
+  requirePermission("jobs.update"),
+  validateBody(replaceSessionCrewSchema),
+  replaceSessionCrewController,
+);
+router.delete(
+  "/:id/sessions/:sessionId",
+  requirePermission("jobs.update"),
+  deleteJobSessionController,
+);
+router.post(
+  "/:id/crew/:sessionCrewId/pay",
+  requirePermission("jobs.update"),
+  markJobCrewPaidController,
 );
 router.patch(
   "/:id/checklist/:itemId",

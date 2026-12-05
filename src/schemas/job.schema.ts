@@ -119,5 +119,12 @@ export const patchDeliverableSchema = z.object({
   sortOrder: z.number().int().min(0).optional(),
 });
 
+/** Replace crew on one session (optionally copy to every session on the job). */
+export const replaceSessionCrewSchema = z.object({
+  crew: z.array(sessionCrewSchema).max(50),
+  applyToAll: z.boolean().optional().default(false),
+});
+
 export type CreateJobBody = z.infer<typeof createJobSchema>;
 export type UpdateJobBody = z.infer<typeof updateJobSchema>;
+export type ReplaceSessionCrewBody = z.infer<typeof replaceSessionCrewSchema>;

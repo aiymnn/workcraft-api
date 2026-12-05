@@ -702,6 +702,23 @@ export async function deleteQuotation(studioId: number, id: number) {
     throw new QuotationServiceError("Quotation not found.", 404);
   }
 
+  // Converted source quote: job keeps quotation_id for audit — do not orphan history.
+  const convertedJobId = await findJobIdForQuotation(studioId, id);
+  if (convertedJobId != null) {
+    throw new QuotationServiceError(
+      "This quotation was converted to a job. Keep it for the booking record — open the job instead of deleting.",
+      409,
+    );
+  }
+
+  // Add-on quote already attached to a job.
+  if (existing.jobId != null) {
+    throw new QuotationServiceError(
+      "This quotation is linked to a job as an add-on. Keep it on the job record, or detach it before deleting.",
+      409,
+    );
+  }
+
   await db
     .delete(quotations)
     .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
@@ -722,6 +739,7 @@ export async function issueQuotationBookingLink(
     .select({
       id: quotations.id,
       number: quotations.number,
+      status: quotations.status,
       publicToken: quotations.publicToken,
     })
     .from(quotations)
@@ -731,6 +749,13 @@ export async function issueQuotationBookingLink(
   const quote = rows[0];
   if (!quote) {
     throw new QuotationServiceError("Quotation not found.", 404);
+  }
+
+  if (quote.status === "LOST") {
+    throw new QuotationServiceError(
+      "Lost quotations cannot be shared. Reopen as draft first.",
+      409,
+    );
   }
 
   let token = quote.publicToken;

@@ -14,6 +14,7 @@ import {
 } from "drizzle-orm";
 import { db } from "../db/database.js";
 import { clients } from "../db/schema/clients.js";
+import { invoices, payments } from "../db/schema/money.js";
 import { quotations } from "../db/schema/quotations.js";
 import { studioMembers } from "../db/schema/studio_members.js";
 import { crewContacts } from "../db/schema/crew_contacts.js";
@@ -160,35 +161,110 @@ async function assertCrewRefs(studioId: number, crew: CrewInput[]) {
   }
 }
 
+type PreviousSessionCrew = {
+  startsAt: Date;
+  crew: (typeof sessionCrew.$inferSelect)[];
+};
+
+function sessionStartKey(value: Date | string) {
+  const date = value instanceof Date ? value : new Date(value);
+  return date.getTime();
+}
+
+function feeKey(value: string | null | undefined) {
+  if (value == null || value === "") return "";
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(2) : String(value);
+}
+
+function matchPreviousCrew(
+  previous: (typeof sessionCrew.$inferSelect)[],
+  row: CrewInput,
+) {
+  return previous.find((existing) => {
+    if (row.studioMemberId != null) {
+      return existing.studioMemberId === row.studioMemberId;
+    }
+    if (row.crewContactId != null) {
+      return existing.crewContactId === row.crewContactId;
+    }
+    return false;
+  });
+}
+
+function assertPaidCrewKept(
+  previous: (typeof sessionCrew.$inferSelect)[],
+  next: CrewInput[],
+  context: string,
+) {
+  const paid = previous.filter((row) => row.paidAt != null);
+  for (const row of paid) {
+    const kept = next.some((candidate) => {
+      const samePerson =
+        (row.studioMemberId != null &&
+          candidate.studioMemberId === row.studioMemberId) ||
+        (row.crewContactId != null &&
+          candidate.crewContactId === row.crewContactId);
+      return samePerson && feeKey(candidate.feeAmount) === feeKey(row.feeAmount);
+    });
+    if (!kept) {
+      throw new JobServiceError(
+        `${context} Already-paid crew must stay on the session with the same fee — money history depends on it.`,
+        409,
+      );
+    }
+  }
+}
+
 async function insertSessions(
   jobId: number,
   sessions: SessionInput[],
   studioId: number,
   tx: Tx,
+  previousSessions: PreviousSessionCrew[] = [],
 ) {
   for (const session of sessions) {
     await assertCrewRefs(studioId, session.crew ?? []);
+    const startsAt = parseDate(session.startsAt, true)!;
+    const previousCrew =
+      previousSessions.find(
+        (row) => sessionStartKey(row.startsAt) === sessionStartKey(startsAt),
+      )?.crew ?? [];
+    const crew = session.crew ?? [];
+    assertPaidCrewKept(
+      previousCrew,
+      crew,
+      "Cannot drop or change paid crew while updating sessions.",
+    );
+
     const result = await tx.insert(jobSessions).values({
       jobId,
       ceremonyTypeItemId: session.ceremonyTypeItemId ?? null,
       label: emptyToNull(session.label),
-      startsAt: parseDate(session.startsAt, true)!,
+      startsAt,
       endsAt: parseDate(session.endsAt),
       venue: emptyToNull(session.venue),
     });
     const sessionId = result[0].insertId;
-    const crew = session.crew ?? [];
     if (crew.length > 0) {
       await tx.insert(sessionCrew).values(
-        crew.map((row) => ({
-          sessionId,
-          studioMemberId: row.studioMemberId ?? null,
-          crewContactId: row.crewContactId ?? null,
-          crewRoleItemId: row.crewRoleItemId ?? null,
-          feeAmount: row.feeAmount ?? null,
-          paidAt: null,
-          expenseId: null,
-        })),
+        crew.map((row) => {
+          const prev = matchPreviousCrew(previousCrew, row);
+          const nextFee = row.feeAmount ?? null;
+          const keepPaid =
+            prev != null &&
+            prev.paidAt != null &&
+            feeKey(prev.feeAmount) === feeKey(nextFee);
+          return {
+            sessionId,
+            studioMemberId: row.studioMemberId ?? null,
+            crewContactId: row.crewContactId ?? null,
+            crewRoleItemId: row.crewRoleItemId ?? null,
+            feeAmount: nextFee,
+            paidAt: keepPaid ? prev.paidAt : null,
+            expenseId: keepPaid ? prev.expenseId : null,
+          };
+        }),
       );
     }
   }
@@ -579,6 +655,32 @@ export async function updateJob(
       // Replace only provided collections; clear all then reinsert provided ones
       // and leave omitted collections untouched via selective clear
       if (input.sessions !== undefined) {
+        const previousSessions: PreviousSessionCrew[] = existing.sessions.map(
+          (session) => ({
+            startsAt:
+              session.startsAt instanceof Date
+                ? session.startsAt
+                : new Date(session.startsAt),
+            crew: session.crew,
+          }),
+        );
+
+        for (const previous of previousSessions) {
+          const paid = previous.crew.filter((row) => row.paidAt != null);
+          if (paid.length === 0) continue;
+          const stillPresent = input.sessions.some(
+            (session) =>
+              sessionStartKey(session.startsAt) ===
+              sessionStartKey(previous.startsAt),
+          );
+          if (!stillPresent) {
+            throw new JobServiceError(
+              "Cannot delete a session that has paid crew payouts. Keep it for money history.",
+              409,
+            );
+          }
+        }
+
         const sessionRows = await tx
           .select({ id: jobSessions.id })
           .from(jobSessions)
@@ -590,7 +692,13 @@ export async function updateJob(
             .where(inArray(sessionCrew.sessionId, sessionIds));
         }
         await tx.delete(jobSessions).where(eq(jobSessions.jobId, id));
-        await insertSessions(id, input.sessions, studioId, tx);
+        await insertSessions(
+          id,
+          input.sessions,
+          studioId,
+          tx,
+          previousSessions,
+        );
       }
       if (input.checklistItems !== undefined) {
         await tx
@@ -614,9 +722,160 @@ export async function updateJob(
   return updated;
 }
 
+/**
+ * Replace crew on one session without rewriting job sessions (keeps dates,
+ * Google event ids, and paid payouts when the same person+fee is kept).
+ */
+export async function replaceJobSessionCrew(
+  studioId: number,
+  jobId: number,
+  sessionId: number,
+  input: { crew: CrewInput[]; applyToAll?: boolean },
+) {
+  const job = await getJob(studioId, jobId);
+  if (!job) throw new JobServiceError("Job not found.", 404);
+
+  const anchor = job.sessions.find((session) => session.id === sessionId);
+  if (!anchor) {
+    throw new JobServiceError("Session not found on this job.", 404);
+  }
+
+  await assertCrewRefs(studioId, input.crew);
+
+  const targets = input.applyToAll === true ? job.sessions : [anchor];
+  for (const session of targets) {
+    assertPaidCrewKept(
+      session.crew,
+      input.crew,
+      "Cannot remove paid crew from this session.",
+    );
+  }
+
+  await db.transaction(async (tx) => {
+    for (const session of targets) {
+      const previous = session.crew;
+      await tx
+        .delete(sessionCrew)
+        .where(eq(sessionCrew.sessionId, session.id));
+
+      if (input.crew.length === 0) continue;
+
+      await tx.insert(sessionCrew).values(
+        input.crew.map((row) => {
+          const prev = matchPreviousCrew(previous, row);
+          const nextFee = row.feeAmount ?? null;
+          const keepPaid =
+            prev != null &&
+            prev.paidAt != null &&
+            feeKey(prev.feeAmount) === feeKey(nextFee);
+
+          return {
+            sessionId: session.id,
+            studioMemberId: row.studioMemberId ?? null,
+            crewContactId: row.crewContactId ?? null,
+            crewRoleItemId: row.crewRoleItemId ?? null,
+            feeAmount: nextFee,
+            paidAt: keepPaid ? prev.paidAt : null,
+            expenseId: keepPaid ? prev.expenseId : null,
+          };
+        }),
+      );
+    }
+  });
+
+  const updated = await getJob(studioId, jobId);
+  if (!updated) throw new JobServiceError("Job not found.", 404);
+  return updated;
+}
+
+/** Delete one session. Blocked when any crew on it is already marked paid. */
+export async function deleteJobSession(
+  studioId: number,
+  jobId: number,
+  sessionId: number,
+) {
+  const job = await getJob(studioId, jobId);
+  if (!job) throw new JobServiceError("Job not found.", 404);
+
+  const session = job.sessions.find((row) => row.id === sessionId);
+  if (!session) {
+    throw new JobServiceError("Session not found on this job.", 404);
+  }
+
+  const paid = session.crew.filter((row) => row.paidAt != null);
+  if (paid.length > 0) {
+    throw new JobServiceError(
+      "This session has paid crew payouts. Keep it for money history — you can still edit times/venue.",
+      409,
+    );
+  }
+
+  await db
+    .delete(jobSessions)
+    .where(and(eq(jobSessions.id, sessionId), eq(jobSessions.jobId, jobId)));
+
+  const updated = await getJob(studioId, jobId);
+  if (!updated) throw new JobServiceError("Job not found.", 404);
+  return updated;
+}
+
+/**
+ * Hard-delete is for mistaken / empty bookings only.
+ * Prefer Cancel when the job should stay on the books.
+ * Blocks: COMPLETED, any PAID payment, any SENT/PAID invoice.
+ * DRAFT (and VOID) invoices may cascade with the job.
+ */
 export async function deleteJob(studioId: number, id: number) {
   const existing = await getJob(studioId, id);
   if (!existing) throw new JobServiceError("Job not found.", 404);
+
+  if (existing.status === "COMPLETED") {
+    throw new JobServiceError(
+      "Completed jobs are closed records and cannot be deleted. Keep them for history.",
+      409,
+    );
+  }
+
+  const [paidPayment] = await db
+    .select({ id: payments.id })
+    .from(payments)
+    .where(
+      and(
+        eq(payments.studioId, studioId),
+        eq(payments.jobId, id),
+        eq(payments.status, "PAID"),
+      ),
+    )
+    .limit(1);
+
+  if (paidPayment) {
+    throw new JobServiceError(
+      "This job has recorded payments. Cancel the booking instead of deleting — money history must stay intact.",
+      409,
+    );
+  }
+
+  const [lockedInvoice] = await db
+    .select({ id: invoices.id, status: invoices.status })
+    .from(invoices)
+    .where(
+      and(
+        eq(invoices.studioId, studioId),
+        eq(invoices.jobId, id),
+        inArray(invoices.status, ["SENT", "PAID"]),
+      ),
+    )
+    .limit(1);
+
+  if (lockedInvoice) {
+    throw new JobServiceError(
+      lockedInvoice.status === "PAID"
+        ? "This job has a paid invoice. Cancel the booking instead of deleting."
+        : "This job has a sent invoice. Void or keep the invoice, then cancel the booking — do not delete the job.",
+      409,
+    );
+  }
+
   await db
     .delete(jobs)
     .where(and(eq(jobs.id, id), eq(jobs.studioId, studioId)));
