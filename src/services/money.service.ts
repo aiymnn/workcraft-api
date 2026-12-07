@@ -28,6 +28,7 @@ import {
   payments,
 } from "../db/schema/money.js";
 import { diffChanges, recordAudit } from "../audit/audit.service.js";
+import { paymentNotOnVoidInvoice } from "../lib/payment-filters.js";
 
 const PAYMENT_FIELDS = [
   "jobId",
@@ -114,6 +115,32 @@ async function assertJobInStudio(studioId: number, jobId: number) {
   if (!rows[0]) {
     throw new MoneyServiceError("Job not found in this studio.", 400);
   }
+}
+
+/**
+ * Every payment belongs to an invoice milestone. Returns the job that milestone's invoice
+ * belongs to; rejects unknown milestones and milestones on VOID invoices.
+ */
+async function resolvePaymentMilestone(studioId: number, milestoneId: number) {
+  const rows = await db
+    .select({ jobId: invoices.jobId, invoiceStatus: invoices.status })
+    .from(invoiceMilestones)
+    .innerJoin(invoices, eq(invoiceMilestones.invoiceId, invoices.id))
+    .where(
+      and(eq(invoiceMilestones.id, milestoneId), eq(invoices.studioId, studioId)),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) {
+    throw new MoneyServiceError("Milestone not found in this studio.", 400);
+  }
+  if (row.invoiceStatus === "VOID") {
+    throw new MoneyServiceError(
+      "This milestone belongs to a void invoice. Record the payment on a live invoice.",
+      400,
+    );
+  }
+  return { jobId: row.jobId };
 }
 
 async function allocateInvoiceNumber(studioId: number, tx: Tx) {
@@ -419,7 +446,10 @@ export async function listPayments(params: {
 }) {
   const page = Math.max(1, params.page);
   const pageSize = Math.min(100, Math.max(1, params.pageSize));
-  const conditions: SQL[] = [eq(payments.studioId, params.studioId)];
+  const conditions: SQL[] = [
+    eq(payments.studioId, params.studioId),
+    paymentNotOnVoidInvoice,
+  ];
   if (params.status) conditions.push(eq(payments.status, params.status));
   if (params.jobId) conditions.push(eq(payments.jobId, params.jobId));
   const where = and(...conditions);
@@ -471,12 +501,24 @@ export async function createPayment(
     notes?: string | null;
   },
 ) {
-  if (input.jobId != null) await assertJobInStudio(studioId, input.jobId);
+  if (input.milestoneId == null) {
+    throw new MoneyServiceError(
+      "A payment must be recorded against an invoice milestone.",
+      400,
+    );
+  }
+  const milestone = await resolvePaymentMilestone(studioId, input.milestoneId);
+  if (input.jobId != null && input.jobId !== milestone.jobId) {
+    throw new MoneyServiceError(
+      "That milestone belongs to a different job.",
+      400,
+    );
+  }
 
   const values = {
     studioId,
-    jobId: input.jobId ?? null,
-    milestoneId: input.milestoneId ?? null,
+    jobId: milestone.jobId,
+    milestoneId: input.milestoneId,
     amount: input.amount,
     status: input.status ?? ("UNPAID" as const),
     paidAt: parseDate(input.paidAt),
@@ -521,11 +563,30 @@ export async function updatePayment(
 ) {
   const existing = await getPayment(studioId, id);
   if (!existing) throw new MoneyServiceError("Payment not found.", 404);
-  if (input.jobId != null) await assertJobInStudio(studioId, input.jobId);
+  if (input.milestoneId === null) {
+    throw new MoneyServiceError(
+      "A payment must stay linked to an invoice milestone.",
+      400,
+    );
+  }
 
   const updates: Partial<typeof payments.$inferInsert> = {};
-  if (input.jobId !== undefined) updates.jobId = input.jobId;
-  if (input.milestoneId !== undefined) updates.milestoneId = input.milestoneId;
+  if (input.milestoneId !== undefined) {
+    const milestone = await resolvePaymentMilestone(studioId, input.milestoneId);
+    if (input.jobId != null && input.jobId !== milestone.jobId) {
+      throw new MoneyServiceError(
+        "That milestone belongs to a different job.",
+        400,
+      );
+    }
+    updates.milestoneId = input.milestoneId;
+    updates.jobId = milestone.jobId;
+  } else if (input.jobId !== undefined && input.jobId !== existing.jobId) {
+    throw new MoneyServiceError(
+      "A payment's job follows its milestone. Change the milestone to move it.",
+      400,
+    );
+  }
   if (input.amount !== undefined) updates.amount = input.amount;
   if (input.status !== undefined) updates.status = input.status;
   if (input.paidAt !== undefined) updates.paidAt = parseDate(input.paidAt);
@@ -955,6 +1016,7 @@ export async function buildTaxExportCsv(studioId: number, year: number) {
         and(
           eq(payments.studioId, studioId),
           eq(payments.status, "PAID"),
+          paymentNotOnVoidInvoice,
           gte(payments.paidAt, start),
           lt(payments.paidAt, end),
         ),

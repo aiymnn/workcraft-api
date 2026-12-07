@@ -13,6 +13,7 @@ import { clients } from "../db/schema/clients.js";
 import { quotations } from "../db/schema/quotations.js";
 import { jobSessions, jobs } from "../db/schema/jobs.js";
 import { expenses, invoiceMilestones, invoices, payments } from "../db/schema/money.js";
+import { paymentNotOnVoidInvoice } from "../lib/payment-filters.js";
 import { optionItems } from "../db/schema/option_lists.js";
 import { studios } from "../db/schema/studios.js";
 
@@ -238,7 +239,11 @@ export async function getDashboardSummary(
       .select({ amount: payments.amount })
       .from(payments)
       .where(
-        and(eq(payments.studioId, studioId), eq(payments.status, "UNPAID")),
+        and(
+          eq(payments.studioId, studioId),
+          eq(payments.status, "UNPAID"),
+          paymentNotOnVoidInvoice,
+        ),
       ),
     db
       .select({
@@ -286,6 +291,7 @@ export async function getDashboardSummary(
         and(
           eq(payments.studioId, studioId),
           eq(payments.status, "PAID"),
+          paymentNotOnVoidInvoice,
           gte(payments.paidAt, range.from),
           lte(payments.paidAt, range.to),
         ),

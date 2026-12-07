@@ -55,7 +55,7 @@ export const updateInvoiceSchema = z.object({
 
 export const createPaymentSchema = z.object({
   jobId: z.number().int().positive().optional().nullable(),
-  milestoneId: z.number().int().positive().optional().nullable(),
+  milestoneId: z.number().int().positive(),
   amount: moneySchema,
   status: z.enum(paymentStatuses).optional(),
   paidAt: optionalDateTime,

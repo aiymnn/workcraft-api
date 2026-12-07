@@ -15,6 +15,7 @@ import { db } from "../db/database.js";
 import { clients } from "../db/schema/clients.js";
 import { jobs, jobSessions } from "../db/schema/jobs.js";
 import { payments } from "../db/schema/money.js";
+import { paymentNotOnVoidInvoice } from "../lib/payment-filters.js";
 import { diffChanges, recordAudit } from "../audit/audit.service.js";
 
 /** Client fields shown in the audit trail. ID numbers (NRIC/SSM, TIN) are only flagged, never stored. */
@@ -94,6 +95,7 @@ async function attachClientStats(
       and(
         eq(payments.studioId, studioId),
         eq(payments.status, "PAID"),
+        paymentNotOnVoidInvoice,
         inArray(jobs.clientId, clientIds),
       ),
     )
