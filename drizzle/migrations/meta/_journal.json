@@ -78,6 +78,13 @@
       "when": 1796478336492,
       "tag": "0010_add_audit_log",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "5",
+      "when": 1796680653098,
+      "tag": "0011_acoustic_king_cobra",
+      "breakpoints": true
     }
   ]
 }

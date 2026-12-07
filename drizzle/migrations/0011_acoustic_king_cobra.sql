@@ -1,0 +1,1 @@
+ALTER TABLE `pricing_saved_calcs` ADD `direct_costs` json;

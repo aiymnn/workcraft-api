@@ -22,11 +22,18 @@ export const upsertTargetsSchema = z.object({
   profitGoal: moneySchema,
 });
 
+const directCostLineSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().max(200),
+  amount: z.number().min(0).max(100_000_000),
+});
+
 export const createSavedCalcSchema = z.object({
   name: z.string().trim().min(1).max(200),
   sellPrice: moneySchema,
   directCost: moneySchema,
   verdict: z.string().trim().max(32).optional().nullable(),
+  directCosts: z.array(directCostLineSchema).max(100).optional().nullable(),
   notes: z.string().trim().max(8000).optional().nullable(),
   packageId: z.number().int().positive().optional().nullable(),
 });

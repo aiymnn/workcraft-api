@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "../db/database.js";
 import {
   pricingOpex,
@@ -6,6 +6,10 @@ import {
   pricingTargets,
 } from "../db/schema/pricing.js";
 import { diffChanges, recordAudit } from "../audit/audit.service.js";
+import { expenses, payments } from "../db/schema/money.js";
+import { jobs } from "../db/schema/jobs.js";
+import { quotationLineItems } from "../db/schema/quotations.js";
+import { paymentNotOnVoidInvoice } from "../lib/payment-filters.js";
 
 const TARGET_AUDIT_FIELDS = ["jobsPerMonth", "avgPrice", "profitGoal"] as const;
 const SAVED_CALC_AUDIT_FIELDS = [
@@ -13,9 +17,12 @@ const SAVED_CALC_AUDIT_FIELDS = [
   "sellPrice",
   "directCost",
   "verdict",
+  "directCosts",
   "notes",
   "packageId",
 ] as const;
+
+export type DirectCostLine = { id: string; name: string; amount: number };
 
 export class PricingServiceError extends Error {
   constructor(
@@ -171,6 +178,7 @@ export async function createSavedCalc(
     sellPrice: string;
     directCost: string;
     verdict?: string | null;
+    directCosts?: DirectCostLine[] | null;
     notes?: string | null;
     packageId?: number | null;
   },
@@ -181,6 +189,7 @@ export async function createSavedCalc(
     sellPrice: input.sellPrice,
     directCost: input.directCost,
     verdict: emptyToNull(input.verdict),
+    directCosts: input.directCosts ?? null,
     notes: emptyToNull(input.notes),
     packageId: input.packageId ?? null,
   };
@@ -212,6 +221,7 @@ export async function updateSavedCalc(
     sellPrice?: string;
     directCost?: string;
     verdict?: string | null;
+    directCosts?: DirectCostLine[] | null;
     notes?: string | null;
     packageId?: number | null;
   },
@@ -224,6 +234,7 @@ export async function updateSavedCalc(
   if (input.sellPrice !== undefined) updates.sellPrice = input.sellPrice;
   if (input.directCost !== undefined) updates.directCost = input.directCost;
   if (input.verdict !== undefined) updates.verdict = emptyToNull(input.verdict);
+  if (input.directCosts !== undefined) updates.directCosts = input.directCosts;
   if (input.notes !== undefined) updates.notes = emptyToNull(input.notes);
   if (input.packageId !== undefined) updates.packageId = input.packageId;
 
@@ -292,11 +303,111 @@ export async function deleteSavedCalc(studioId: number, id: number) {
   return { id, deleted: true as const };
 }
 
+export type PackageActuals = {
+  jobCount: number;
+  avgCollected: number;
+  avgExpenses: number;
+  avgProfit: number;
+};
+
+/**
+ * Real results for jobs sold with a Settings package: non-cancelled jobs whose quotation has a
+ * line item for that package. Collected = PAID payments (void-invoice money excluded);
+ * expenses = logged job expenses except owner drawings. Figures are per job, not per package,
+ * because a job can contain several packages.
+ */
+export async function getPackageActuals(
+  studioId: number,
+  packageIds: number[],
+): Promise<Map<number, PackageActuals>> {
+  const result = new Map<number, PackageActuals>();
+  if (packageIds.length === 0) return result;
+
+  const links = await db
+    .selectDistinct({
+      packageId: quotationLineItems.packageId,
+      jobId: jobs.id,
+    })
+    .from(quotationLineItems)
+    .innerJoin(jobs, eq(jobs.quotationId, quotationLineItems.quotationId))
+    .where(
+      and(
+        eq(jobs.studioId, studioId),
+        ne(jobs.status, "CANCELLED"),
+        inArray(quotationLineItems.packageId, packageIds),
+      ),
+    );
+  if (links.length === 0) return result;
+
+  const jobIds = [...new Set(links.map((l) => l.jobId))];
+  const [paidRows, expenseRows] = await Promise.all([
+    db
+      .select({
+        jobId: payments.jobId,
+        total: sql<string>`COALESCE(SUM(${payments.amount}), 0)`,
+      })
+      .from(payments)
+      .where(
+        and(
+          eq(payments.studioId, studioId),
+          eq(payments.status, "PAID"),
+          inArray(payments.jobId, jobIds),
+          paymentNotOnVoidInvoice,
+        ),
+      )
+      .groupBy(payments.jobId),
+    db
+      .select({
+        jobId: expenses.jobId,
+        total: sql<string>`COALESCE(SUM(${expenses.amount}), 0)`,
+      })
+      .from(expenses)
+      .where(
+        and(
+          eq(expenses.studioId, studioId),
+          inArray(expenses.jobId, jobIds),
+          ne(expenses.taxBucket, "DRAWING"),
+        ),
+      )
+      .groupBy(expenses.jobId),
+  ]);
+  const paidByJob = new Map(paidRows.map((r) => [r.jobId, Number(r.total)]));
+  const spentByJob = new Map(expenseRows.map((r) => [r.jobId, Number(r.total)]));
+
+  const jobsByPackage = new Map<number, number[]>();
+  for (const link of links) {
+    if (link.packageId == null) continue;
+    const list = jobsByPackage.get(link.packageId) ?? [];
+    list.push(link.jobId);
+    jobsByPackage.set(link.packageId, list);
+  }
+  for (const [packageId, ids] of jobsByPackage) {
+    const collected = ids.reduce((s, id) => s + (paidByJob.get(id) ?? 0), 0);
+    const spent = ids.reduce((s, id) => s + (spentByJob.get(id) ?? 0), 0);
+    const n = ids.length;
+    result.set(packageId, {
+      jobCount: n,
+      avgCollected: collected / n,
+      avgExpenses: spent / n,
+      avgProfit: (collected - spent) / n,
+    });
+  }
+  return result;
+}
+
 export async function getPricingHub(studioId: number) {
   const [opex, targets, calcs] = await Promise.all([
     getOpex(studioId),
     getTargets(studioId),
     listSavedCalcs(studioId),
   ]);
-  return { opex, targets, savedCalcs: calcs };
+  const packageIds = [
+    ...new Set(calcs.map((c) => c.packageId).filter((id): id is number => id != null)),
+  ];
+  const actuals = await getPackageActuals(studioId, packageIds);
+  const savedCalcs = calcs.map((c) => ({
+    ...c,
+    actual: c.packageId != null ? (actuals.get(c.packageId) ?? null) : null,
+  }));
+  return { opex, targets, savedCalcs };
 }

@@ -65,6 +65,11 @@ export const pricingSavedCalcs = mysqlTable("pricing_saved_calcs", {
 
   verdict: varchar("verdict", { length: 32 }),
 
+  /** Itemised direct costs ({ id, name, amount }[]) so a saved calculation can be reopened. */
+  directCosts: json("direct_costs").$type<
+    { id: string; name: string; amount: number }[]
+  >(),
+
   notes: text("notes"),
 
   packageId: int("package_id"),
