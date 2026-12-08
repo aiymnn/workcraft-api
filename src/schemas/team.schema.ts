@@ -1,4 +1,5 @@
 import * as z from "zod";
+import { optionalPhoneSchema } from "./phone.schema.js";
 
 const craftItemIdsSchema = z.array(z.number().int().positive()).max(50);
 
@@ -6,21 +7,21 @@ export const createTeamMemberSchema = z.object({
   name: z.string().trim().min(1).max(100),
   email: z.string().trim().email().max(255),
   password: z.string().min(8).max(128),
-  phone: z.string().trim().max(32).optional().nullable(),
+  phone: optionalPhoneSchema,
   access: z.enum(["ADMIN", "MEMBER"]),
   craftItemIds: craftItemIdsSchema.optional(),
 });
 
 export const updateTeamMemberSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
-  phone: z.string().trim().max(32).optional().nullable(),
+  phone: optionalPhoneSchema,
   access: z.enum(["ADMIN", "MEMBER"]).optional(),
   craftItemIds: craftItemIdsSchema.optional(),
 });
 
 export const createCrewContactSchema = z.object({
   name: z.string().trim().min(1).max(200),
-  phone: z.string().trim().max(32).optional().nullable(),
+  phone: optionalPhoneSchema,
   email: z
     .union([z.string().trim().email().max(255), z.literal("")])
     .optional()
@@ -30,7 +31,7 @@ export const createCrewContactSchema = z.object({
 
 export const updateCrewContactSchema = z.object({
   name: z.string().trim().min(1).max(200).optional(),
-  phone: z.string().trim().max(32).optional().nullable(),
+  phone: optionalPhoneSchema,
   email: z
     .union([z.string().trim().email().max(255), z.literal("")])
     .optional()

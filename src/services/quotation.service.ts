@@ -892,15 +892,17 @@ type SessionOverrideInput = {
 
 /** Quotes often carry undated sessions; a job session needs a real start. */
 function defaultSessionStart(at = new Date()) {
+  // 09:00 studio time (Malaysia, UTC+8). The server runs in UTC, so using
+  // local setHours() would show up as 17:00 in the studio.
   const start = new Date(at);
-  start.setDate(start.getDate() + 7);
-  start.setHours(9, 0, 0, 0);
+  start.setUTCDate(start.getUTCDate() + 7);
+  start.setUTCHours(1, 0, 0, 0);
   return start;
 }
 
 function defaultSessionEnd(start: Date) {
   const end = new Date(start);
-  end.setHours(17, 0, 0, 0);
+  end.setUTCHours(9, 0, 0, 0); // 17:00 studio time
   return end;
 }
 
@@ -1255,5 +1257,6 @@ export async function convertQuotationToJob(
     // Activity is best-effort; convert already succeeded.
   }
 
-  return loadConvertResult(studioId, jobId, id, true);
+  const result = await loadConvertResult(studioId, jobId, id, true);
+  return { ...result, placeholderSessionDates: shootIsPlaceholder };
 }
