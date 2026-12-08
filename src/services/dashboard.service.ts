@@ -2,6 +2,7 @@ import {
   and,
   asc,
   count,
+  countDistinct,
   eq,
   gte,
   inArray,
@@ -200,6 +201,39 @@ async function loadAttention(
     .map(({ settled: _settled, ...item }) => item);
 }
 
+/**
+ * Money still to collect: invoice milestones on live (not VOID / PAID)
+ * invoices with no PAID payment. Matches the Money page "To collect".
+ */
+async function loadUnpaidMilestones(
+  studioId: number,
+): Promise<{ amount: string }[]> {
+  const rows = await db
+    .select({
+      milestoneId: invoiceMilestones.id,
+      amount: invoiceMilestones.amount,
+      invoiceStatus: invoices.status,
+      paymentStatus: payments.status,
+    })
+    .from(invoiceMilestones)
+    .innerJoin(invoices, eq(invoiceMilestones.invoiceId, invoices.id))
+    .leftJoin(payments, eq(payments.milestoneId, invoiceMilestones.id))
+    .where(eq(invoices.studioId, studioId));
+
+  const settled = new Set<number>();
+  const open = new Map<number, string>();
+  for (const row of rows) {
+    if (row.invoiceStatus === "VOID" || row.invoiceStatus === "PAID") continue;
+    if (row.paymentStatus === "PAID" || row.paymentStatus === "WRITTEN_OFF") {
+      settled.add(row.milestoneId);
+    }
+    open.set(row.milestoneId, row.amount);
+  }
+  return [...open.entries()]
+    .filter(([id]) => !settled.has(id))
+    .map(([, amount]) => ({ amount }));
+}
+
 export async function getDashboardSummary(
   studioId: number,
   rangeInput: DashboardRangeInput = {},
@@ -214,6 +248,7 @@ export async function getDashboardSummary(
     unpaidPayments,
     upcomingSessions,
     cancelledJobs,
+    upcomingTotals,
     acceptedQuotes,
     studioRows,
     paidInRange,
@@ -235,16 +270,7 @@ export async function getDashboardSummary(
       .from(jobs)
       .where(eq(jobs.studioId, studioId))
       .groupBy(jobs.status),
-    db
-      .select({ amount: payments.amount })
-      .from(payments)
-      .where(
-        and(
-          eq(payments.studioId, studioId),
-          eq(payments.status, "UNPAID"),
-          paymentNotOnVoidInvoice,
-        ),
-      ),
+    loadUnpaidMilestones(studioId),
     db
       .select({
         session: jobSessions,
@@ -270,6 +296,20 @@ export async function getDashboardSummary(
       .select({ total: count() })
       .from(jobs)
       .where(and(eq(jobs.studioId, studioId), eq(jobs.status, "CANCELLED"))),
+    db
+      .select({
+        sessionTotal: count(),
+        jobTotal: countDistinct(jobSessions.jobId),
+      })
+      .from(jobSessions)
+      .innerJoin(jobs, eq(jobSessions.jobId, jobs.id))
+      .where(
+        and(
+          eq(jobs.studioId, studioId),
+          eq(jobs.status, "CONFIRMED"),
+          gte(jobSessions.startsAt, now),
+        ),
+      ),
     db
       .select({ totalAmount: quotations.totalAmount })
       .from(quotations)
@@ -346,7 +386,9 @@ export async function getDashboardSummary(
 
   const clientsTotal = Number(clientCountRows[0]?.total ?? 0);
   const expectedIncome = moneySum(unpaidPayments);
-  const bookedAhead = jobsByStatus.CONFIRMED;
+  // Confirmed jobs that still have a session ahead (not just status CONFIRMED).
+  const bookedAhead = Number(upcomingTotals[0]?.jobTotal ?? 0);
+  const upcomingSessionsCount = Number(upcomingTotals[0]?.sessionTotal ?? 0);
   const acceptedRevenue = acceptedQuotes.reduce(
     (sum, row) => sum + Number(row.totalAmount || 0),
     0,
@@ -373,6 +415,7 @@ export async function getDashboardSummary(
     kpis: {
       expectedIncome,
       bookedAhead,
+      upcomingSessionsCount,
       averagePerClient,
       cancellations: Number(cancelledJobs[0]?.total ?? 0),
       clientsTotal,

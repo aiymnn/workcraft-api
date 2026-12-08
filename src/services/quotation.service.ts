@@ -935,6 +935,7 @@ function planJobSessions(
       (usedDefaultStart ? defaultSessionEnd(startsAt) : null);
 
     return {
+      usedDefaultStart,
       ceremonyTypeItemId: session?.ceremonyTypeItemId ?? null,
       label:
         override?.label !== undefined
@@ -990,11 +991,14 @@ function dueDateForPaymentRow(
     dueAnchor: "TODAY" | "BEFORE_SHOOT" | "AFTER_SHOOT";
   },
   shootStart: Date | null,
+  shootIsPlaceholder = false,
 ): Date {
   const n = row.dueN ?? 0;
   if (row.dueAnchor === "BEFORE_SHOOT") {
     const base = shootStart ?? new Date();
-    return addDueUnits(base, n, row.dueUnit, -1);
+    const due = addDueUnits(base, n, row.dueUnit, -1);
+    const now = new Date();
+    return shootIsPlaceholder && due < now ? now : due;
   }
   if (row.dueAnchor === "AFTER_SHOOT") {
     const base = shootStart ?? new Date();
@@ -1016,6 +1020,8 @@ export function buildInvoiceMilestonesFromQuote(input: {
   }>;
   totalAmount: string | number | null | undefined;
   shootStart: Date | null;
+  /** True when shootStart is only the default placeholder, not a real date. */
+  shootIsPlaceholder?: boolean;
 }): MilestoneInput[] {
   const total = Math.round(moneyToNumber(String(input.totalAmount ?? 0)) * 100) / 100;
   const rows = [...input.paymentRows].sort(
@@ -1055,7 +1061,11 @@ export function buildInvoiceMilestonesFromQuote(input: {
   return rows.map((row, index) => ({
     label: row.label.trim() || `Payment ${index + 1}`,
     amount: amounts[index]!.toFixed(2),
-    dueDate: dueDateForPaymentRow(row, input.shootStart).toISOString(),
+    dueDate: dueDateForPaymentRow(
+      row,
+      input.shootStart,
+      input.shootIsPlaceholder ?? false,
+    ).toISOString(),
     sortOrder: row.sortOrder ?? index,
   }));
 }
@@ -1126,10 +1136,17 @@ export async function convertQuotationToJob(
       .filter((value): value is Date => value instanceof Date)
       .sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
 
+  // Placeholder session dates must not make "before first event" milestones
+  // overdue the moment the quote converts.
+  const shootIsPlaceholder =
+    plannedSessions.length > 0 &&
+    plannedSessions.every((session) => session.usedDefaultStart);
+
   const milestones = buildInvoiceMilestonesFromQuote({
     paymentRows: quote.paymentRows,
     totalAmount: quote.totalAmount,
     shootStart,
+    shootIsPlaceholder,
   });
 
   let jobId: number;
