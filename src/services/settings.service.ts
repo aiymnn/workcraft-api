@@ -1,5 +1,7 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, like, ne, sql } from "drizzle-orm";
 import { db } from "../db/database.js";
+import { invoices } from "../db/schema/money.js";
+import { quotations } from "../db/schema/quotations.js";
 import {
   optionItems,
   optionLists,
@@ -84,6 +86,41 @@ export async function getStudioSettings(studioId: number) {
   return studio;
 }
 
+type SettingsTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Quote and invoice numbers are `QUO-<year>-<seq>` / `INV-<year>-<seq>`,
+ * taken from the studio's next-number counter. Moving the counter back to a
+ * sequence already used this year would hand out a duplicate number.
+ */
+async function assertNumberUnused(
+  tx: SettingsTx,
+  studioId: number,
+  prefix: "QUO" | "INV",
+  nextNumber: number,
+) {
+  const year = new Date().getFullYear();
+  const pattern = `${prefix}-${year}-%`;
+  const table = prefix === "QUO" ? quotations : invoices;
+  const rows = await tx
+    .select({
+      maxSeq: sql<
+        string | number | null
+      >`MAX(CAST(SUBSTRING_INDEX(${table.number}, '-', -1) AS UNSIGNED))`,
+    })
+    .from(table)
+    .where(and(eq(table.studioId, studioId), like(table.number, pattern)));
+  const maxSeq = Number(rows[0]?.maxSeq ?? 0);
+  if (nextNumber <= maxSeq) {
+    const used = `${prefix}-${year}-${String(maxSeq).padStart(4, "0")}`;
+    const kind = prefix === "QUO" ? "Quotation" : "Invoice";
+    throw new SettingsServiceError(
+      `${kind} number ${used} is already used. Start from ${maxSeq + 1} or higher.`,
+      409,
+    );
+  }
+}
+
 export async function updateStudioSettings(
   studioId: number,
   input: Record<string, unknown>,
@@ -99,7 +136,6 @@ export async function updateStudioSettings(
     "address",
     "phone",
     "email",
-    "logoUrl",
     "payToBank",
     "payToAccountName",
     "payToAccountNo",
@@ -171,6 +207,35 @@ export async function updateStudioSettings(
   }
 
   await db.transaction(async (tx) => {
+    if (
+      (updates.quoteNextNumber !== undefined &&
+        updates.quoteNextNumber !== before.quoteNextNumber) ||
+      (updates.invoiceNextNumber !== undefined &&
+        updates.invoiceNextNumber !== before.invoiceNextNumber)
+    ) {
+      // Same lock the quote/invoice number allocators take, so a document
+      // created meanwhile is counted.
+      await tx.execute(
+        sql`SELECT id FROM studios WHERE id = ${studioId} FOR UPDATE`,
+      );
+      if (
+        updates.quoteNextNumber !== undefined &&
+        updates.quoteNextNumber !== before.quoteNextNumber
+      ) {
+        await assertNumberUnused(tx, studioId, "QUO", updates.quoteNextNumber);
+      }
+      if (
+        updates.invoiceNextNumber !== undefined &&
+        updates.invoiceNextNumber !== before.invoiceNextNumber
+      ) {
+        await assertNumberUnused(
+          tx,
+          studioId,
+          "INV",
+          updates.invoiceNextNumber,
+        );
+      }
+    }
     await tx.update(studios).set(updates).where(eq(studios.id, studioId));
     const changes = diffChanges(
       studioAuditView(before),
@@ -420,6 +485,24 @@ export async function updateOptionItem(
   if (input.label !== undefined) {
     const label = input.label.trim();
     if (!label) throw new SettingsServiceError("Label cannot be empty.", 400);
+    const clash = await db
+      .select({ id: optionItems.id })
+      .from(optionItems)
+      .where(
+        and(
+          eq(optionItems.listId, row.list.id),
+          ne(optionItems.id, itemId),
+          isNull(optionItems.retiredAt),
+          sql`LOWER(TRIM(${optionItems.label})) = ${label.toLowerCase()}`,
+        ),
+      )
+      .limit(1);
+    if (clash[0]) {
+      throw new SettingsServiceError(
+        `"${label}" is already in this list.`,
+        409,
+      );
+    }
     updates.label = label;
   }
   if (input.sortOrder !== undefined) updates.sortOrder = input.sortOrder;

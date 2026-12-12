@@ -15,7 +15,6 @@ export const updateStudioSchema = z.object({
     .optional()
     .nullable(),
   bizType: z.enum(["SOLE_PROP", "SDN_BHD"]).optional().nullable(),
-  logoUrl: z.string().trim().max(512).optional().nullable(),
   payToBank: z.string().trim().max(100).optional().nullable(),
   payToAccountName: z.string().trim().max(200).optional().nullable(),
   payToAccountNo: z.string().trim().max(64).optional().nullable(),
@@ -24,8 +23,9 @@ export const updateStudioSchema = z.object({
   workingDays: z.array(z.number().int().min(1).max(7)).min(0).max(7).optional(),
   capacityPerDay: z.number().int().min(1).max(100).optional(),
   invoiceTemplateId: z.string().trim().max(32).optional(),
-  quoteNextNumber: z.number().int().min(1).optional(),
-  invoiceNextNumber: z.number().int().min(1).optional(),
+  // The logo is set only through POST /studio/logo (file upload).
+  quoteNextNumber: z.number().int().min(1).max(999_999).optional(),
+  invoiceNextNumber: z.number().int().min(1).max(999_999).optional(),
   quoteIntro: z.string().trim().max(8000).optional().nullable(),
   quoteNotes: z.string().trim().max(8000).optional().nullable(),
   invoiceNotes: z.string().trim().max(8000).optional().nullable(),

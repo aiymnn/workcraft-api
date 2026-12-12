@@ -49,7 +49,23 @@ app.use(express.json());
 
 const uploadsRoot = path.join(process.cwd(), "uploads");
 fs.mkdirSync(path.join(uploadsRoot, "logos"), { recursive: true });
-app.use("/uploads", express.static(uploadsRoot));
+app.use(
+  "/uploads",
+  express.static(uploadsRoot, {
+    dotfiles: "deny",
+    index: false,
+    // Uploaded files are images only: never let a browser sniff one into
+    // HTML or run script in it if a bad file ever lands here.
+    setHeaders: (res) => {
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader(
+        "Content-Security-Policy",
+        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+      );
+      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    },
+  }),
+);
 
 const openapiPath = path.join(process.cwd(), "docs", "openapi.yaml");
 

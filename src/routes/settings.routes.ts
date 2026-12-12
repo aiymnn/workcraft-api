@@ -1,5 +1,6 @@
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 import multer from "multer";
+import { MAX_LOGO_BYTES } from "../services/studio-logo.service.js";
 import { requireAuth, requireStudio } from "../auth/auth.middleware.js";
 import { requirePermission } from "../auth/permission.middleware.js";
 import { validateBody } from "../middleware/validation.middleware.js";
@@ -66,10 +67,27 @@ import {
 
 const router = Router();
 
-const logoUpload = multer({
+const logoMulter = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 2 * 1024 * 1024 },
-});
+  limits: { fileSize: MAX_LOGO_BYTES, files: 1 },
+}).single("logo");
+
+/** Multer limit errors are the client's fault: answer 400, not 500. */
+const logoUpload: RequestHandler = (req, res, next) => {
+  logoMulter(req, res, (error: unknown) => {
+    if (error instanceof multer.MulterError) {
+      return res.status(400).json({
+        status: "error",
+        message:
+          error.code === "LIMIT_FILE_SIZE"
+            ? "Logo must be 2MB or smaller."
+            : "Send one image in the 'logo' field.",
+      });
+    }
+    if (error) return next(error);
+    return next();
+  });
+};
 
 router.use(requireAuth, requireStudio);
 
@@ -83,7 +101,7 @@ router.patch(
 router.post(
   "/studio/logo",
   requirePermission("settings.manage"),
-  logoUpload.single("logo"),
+  logoUpload,
   uploadStudioLogoController,
 );
 router.delete(
