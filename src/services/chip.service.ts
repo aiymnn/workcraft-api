@@ -243,73 +243,83 @@ export async function handleChipWebhook(
     return { received: true, duplicate: false, settled: false };
   }
 
-  const milestones = await db
-    .select()
-    .from(invoiceMilestones)
-    .where(eq(invoiceMilestones.invoiceId, invoice.id));
-
-  const targets = reference.milestoneId
-    ? milestones.filter((m) => m.id === reference.milestoneId)
-    : milestones;
-
-  const paidAt = new Date();
-  let settled = 0;
-
-  for (const milestone of targets) {
-    const existing = await db
+  // One transaction: the payments, the invoice status and the audit row land together.
+  const settled = await db.transaction(async (tx) => {
+    const milestones = await tx
       .select()
-      .from(payments)
-      .where(
-        and(
-          eq(payments.studioId, reference.studioId),
-          eq(payments.milestoneId, milestone.id),
-        ),
-      );
+      .from(invoiceMilestones)
+      .where(eq(invoiceMilestones.invoiceId, invoice.id))
+      .for("update");
 
-    if (existing.some((p) => p.status === "PAID")) continue;
+    const targets = reference.milestoneId
+      ? milestones.filter((m) => m.id === reference.milestoneId)
+      : milestones;
 
-    const unpaid = existing.find((p) => p.status === "UNPAID");
-    if (unpaid) {
-      await db
-        .update(payments)
-        .set({ status: "PAID", paidAt })
-        .where(eq(payments.id, unpaid.id));
-    } else {
-      await db.insert(payments).values({
+    const paidAt = new Date();
+    let settled = 0;
+
+    for (const milestone of targets) {
+      const existing = await tx
+        .select()
+        .from(payments)
+        .where(
+          and(
+            eq(payments.studioId, reference.studioId),
+            eq(payments.milestoneId, milestone.id),
+          ),
+        );
+
+      // Checkout never charges settled milestones (paid or written off), so the
+      // callback must not book them as income either.
+      if (existing.some((p) => p.status === "PAID" || p.status === "WRITTEN_OFF")) {
+        continue;
+      }
+
+      const unpaid = existing.find((p) => p.status === "UNPAID");
+      if (unpaid) {
+        // The client was charged the milestone amount at checkout.
+        await tx
+          .update(payments)
+          .set({ status: "PAID", paidAt, amount: milestone.amount })
+          .where(eq(payments.id, unpaid.id));
+      } else {
+        await tx.insert(payments).values({
+          studioId: reference.studioId,
+          jobId: invoice.jobId,
+          milestoneId: milestone.id,
+          amount: milestone.amount,
+          status: "PAID",
+          paidAt,
+          notes: "Paid online via CHIP",
+        });
+      }
+      settled += 1;
+    }
+
+    if (settled > 0 && !reference.milestoneId) {
+      await tx
+        .update(invoices)
+        .set({ status: "PAID" })
+        .where(eq(invoices.id, invoice.id));
+    }
+
+    if (settled > 0) {
+      await recordAudit(tx, {
         studioId: reference.studioId,
-        jobId: invoice.jobId,
-        milestoneId: milestone.id,
-        amount: milestone.amount,
-        status: "PAID",
-        paidAt,
-        notes: "Paid online via CHIP",
+        actorType: "WEBHOOK",
+        actorUserId: null,
+        actorLabel: "CHIP online payment",
+        action: "payment.received_online",
+        module: "money",
+        entityType: "invoice",
+        entityId: invoice.id,
+        entityLabel: invoice.number,
+        summary: `Online payment received for ${invoice.number ?? `invoice #${invoice.id}`} (${settled} milestone(s) marked paid${reference.milestoneId ? "" : ", invoice marked PAID"})`,
+        metadata: { eventId: key, settledMilestones: settled },
       });
     }
-    settled += 1;
-  }
-
-  if (settled > 0 && !reference.milestoneId) {
-    await db
-      .update(invoices)
-      .set({ status: "PAID" })
-      .where(eq(invoices.id, invoice.id));
-  }
-
-  if (settled > 0) {
-    await recordAudit(db, {
-      studioId: reference.studioId,
-      actorType: "WEBHOOK",
-      actorUserId: null,
-      actorLabel: "CHIP online payment",
-      action: "payment.received_online",
-      module: "money",
-      entityType: "invoice",
-      entityId: invoice.id,
-      entityLabel: invoice.number,
-      summary: `Online payment received for ${invoice.number ?? `invoice #${invoice.id}`} (${settled} milestone(s) marked paid${reference.milestoneId ? "" : ", invoice marked PAID"})`,
-      metadata: { eventId: key, settledMilestones: settled },
-    });
-  }
+    return settled;
+  });
 
   return { received: true, duplicate: false, settled: settled > 0 };
 }

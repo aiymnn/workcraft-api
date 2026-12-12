@@ -24,6 +24,7 @@ import {
   listInvoices,
   listOtherIncome,
   listPayments,
+  listReceivables,
   markCrewPayoutPaid,
   updateExpense,
   updateInvoice,
@@ -510,6 +511,20 @@ export async function getTaxExportController(req: AuthenticatedRequest, res: Res
     return res.status(200).send(file.csv);
   } catch (error) {
     return handleError(error, res, "Unable to build the tax export.");
+  }
+}
+
+export async function listReceivablesController(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    const studioId = requireStudioId(req, res);
+    if (studioId === null) return;
+    const data = await listReceivables(studioId);
+    return res.status(200).json({ status: "success", data });
+  } catch (error) {
+    return handleError(error, res, "Unable to list money to collect.");
   }
 }
 

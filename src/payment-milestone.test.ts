@@ -1,7 +1,27 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import request from "supertest";
+import { inArray } from "drizzle-orm";
 import app from "./app.js";
+import { db } from "./db/database.js";
+import { clients } from "./db/schema/clients.js";
+import { jobs } from "./db/schema/jobs.js";
+import { payments } from "./db/schema/money.js";
 import { studioOwnerCredentials } from "./test-support/studio-owner.js";
+
+const createdClientIds: number[] = [];
+const createdJobIds: number[] = [];
+
+// The API archives clients instead of deleting them, so remove test rows directly.
+afterAll(async () => {
+  if (createdJobIds.length > 0) {
+    await db.delete(payments).where(inArray(payments.jobId, createdJobIds));
+    await db.delete(jobs).where(inArray(jobs.id, createdJobIds));
+  }
+  if (createdClientIds.length > 0) {
+    await db.delete(jobs).where(inArray(jobs.clientId, createdClientIds));
+    await db.delete(clients).where(inArray(clients.id, createdClientIds));
+  }
+});
 
 describe("Payments are tied to invoice milestones", () => {
   const { email, password } = studioOwnerCredentials();
@@ -17,6 +37,7 @@ describe("Payments are tied to invoice milestones", () => {
       .send({ name: `Milestone client ${Date.now()}` });
     expect(clientRes.status).toBe(201);
     const clientId = clientRes.body.data.client.id as number;
+    createdClientIds.push(clientId);
 
     const jobRes = await request(app)
       .post("/api/jobs")
@@ -27,6 +48,7 @@ describe("Payments are tied to invoice milestones", () => {
       });
     expect(jobRes.status).toBe(201);
     const jobId = jobRes.body.data.job.id as number;
+    createdJobIds.push(jobId);
 
     const invoice = await request(app)
       .post("/api/money/invoices")
@@ -89,10 +111,5 @@ describe("Payments are tied to invoice milestones", () => {
       .set(auth)
       .send({ milestoneId, amount: 100, status: "PAID" });
     expect(onVoid.status).toBe(400);
-
-    await request(app).delete(`/api/money/payments/${paymentId}`).set(auth);
-    await request(app).delete(`/api/money/invoices/${invoiceId}`).set(auth);
-    await request(app).delete(`/api/jobs/${jobId}`).set(auth);
-    await request(app).delete(`/api/clients/${clientId}`).set(auth);
   });
 });
