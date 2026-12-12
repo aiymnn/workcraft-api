@@ -1201,6 +1201,8 @@ export async function patchDeliverable(
   return getJob(studioId, jobId);
 }
 
+export const CALENDAR_MAX_RANGE_DAYS = 800;
+
 /** Calendar read: sessions in [from, to] inclusive window. */
 export async function listCalendarSessions(params: {
   studioId: number;
@@ -1209,6 +1211,14 @@ export async function listCalendarSessions(params: {
 }) {
   if (params.from.getTime() > params.to.getTime()) {
     throw new JobServiceError("`from` must be before or equal to `to`.", 400);
+  }
+  // Crew "All upcoming" asks for ~2 years; anything wider is a runaway scan.
+  const maxRangeMs = CALENDAR_MAX_RANGE_DAYS * 24 * 60 * 60 * 1000;
+  if (params.to.getTime() - params.from.getTime() > maxRangeMs) {
+    throw new JobServiceError(
+      `Calendar range is limited to ${CALENDAR_MAX_RANGE_DAYS} days.`,
+      400,
+    );
   }
 
   const rows = await db
@@ -1247,17 +1257,21 @@ export async function listCalendarSessions(params: {
     }
   }
 
-  return rows.map((row) => ({
-    ...row.session,
-    crew: crewBySession.get(row.session.id) ?? [],
-    job: {
-      id: row.jobId,
-      number: row.jobNumber,
-      status: row.jobStatus,
-    },
-    client: {
-      id: row.clientId,
-      name: row.clientName,
-    },
-  }));
+  return rows.map((row) => {
+    // googleEventId belongs to whoever last synced; not for other viewers.
+    const { googleEventId: _googleEventId, ...session } = row.session;
+    return {
+      ...session,
+      crew: crewBySession.get(row.session.id) ?? [],
+      job: {
+        id: row.jobId,
+        number: row.jobNumber,
+        status: row.jobStatus,
+      },
+      client: {
+        id: row.clientId,
+        name: row.clientName,
+      },
+    };
+  });
 }

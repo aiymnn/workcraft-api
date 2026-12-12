@@ -1,10 +1,12 @@
-import { and, asc, eq, gte, lte } from "drizzle-orm";
+import { and, asc, eq, gte, isNotNull, lte, ne } from "drizzle-orm";
 import { db } from "../db/database.js";
 import { clients } from "../db/schema/clients.js";
 import { jobSessions, jobs } from "../db/schema/jobs.js";
 import { userOauthConnections } from "../db/schema/user_sessions.js";
 import { getPrimaryStudioMembership } from "../auth/auth.service.js";
+import { userHasPermission } from "../auth/permission.service.js";
 import {
+  deleteGoogleCalendarEvent,
   uploadDriveFile,
   upsertGoogleCalendarEvent,
   withGoogleAccessToken,
@@ -75,8 +77,28 @@ async function runWithTokenRecovery<T>(
   } catch (error) {
     if (error instanceof GoogleOauthError && error.statusCode === 401) {
       await clearGoogleTokens(userId);
+      // Never surface Google's 401 as HTTP 401: the web client treats that as
+      // an expired Workcraft session and signs the user out.
+      throw new GoogleOauthError(
+        "Google access was revoked. Reconnect from Account.",
+        409,
+      );
     }
     throw error;
+  }
+}
+
+async function removeCalendarEvents(
+  accessToken: string,
+  sessions: { id: number; googleEventId: string | null }[],
+) {
+  for (const session of sessions) {
+    if (!session.googleEventId) continue;
+    await deleteGoogleCalendarEvent(accessToken, session.googleEventId);
+    await db
+      .update(jobSessions)
+      .set({ googleEventId: null })
+      .where(eq(jobSessions.id, session.id));
   }
 }
 
@@ -93,6 +115,14 @@ export async function syncStudioCalendar(userId: number) {
   const membership = await getPrimaryStudioMembership(userId);
   if (!membership) {
     throw new GoogleOauthError("No studio membership for this account.", 403);
+  }
+  // The sync copies every studio session (client names, venues) into a
+  // personal calendar, so it needs the same right as reading the Calendar.
+  if (!(await userHasPermission(userId, "calendar.view"))) {
+    throw new GoogleOauthError(
+      "You do not have permission to sync the studio calendar.",
+      403,
+    );
   }
 
   const now = new Date();
@@ -117,6 +147,7 @@ export async function syncStudioCalendar(userId: number) {
     .where(
       and(
         eq(jobs.studioId, membership.studioId),
+        ne(jobs.status, "CANCELLED"),
         gte(jobSessions.startsAt, now),
         lte(jobSessions.startsAt, horizon),
       ),
@@ -124,9 +155,26 @@ export async function syncStudioCalendar(userId: number) {
     .orderBy(asc(jobSessions.startsAt))
     .limit(200);
 
+  // Upcoming sessions of cancelled jobs that were pushed earlier: remove them.
+  const cancelled = await db
+    .select({ id: jobSessions.id, googleEventId: jobSessions.googleEventId })
+    .from(jobSessions)
+    .innerJoin(jobs, eq(jobSessions.jobId, jobs.id))
+    .where(
+      and(
+        eq(jobs.studioId, membership.studioId),
+        eq(jobs.status, "CANCELLED"),
+        isNotNull(jobSessions.googleEventId),
+        gte(jobSessions.startsAt, now),
+        lte(jobSessions.startsAt, horizon),
+      ),
+    )
+    .limit(200);
+
   let synced = 0;
 
   await runWithTokenRecovery(userId, connection, async (accessToken) => {
+    await removeCalendarEvents(accessToken, cancelled);
     for (const session of sessions) {
       const summary = [
         session.clientName,
@@ -236,10 +284,12 @@ export async function syncJobSessionsToCalendarBestEffort(
     if (!connection?.accessTokenEnc || !connection.calendarSyncEnabled) {
       return;
     }
+    if (!(await userHasPermission(userId, "calendar.view"))) return;
 
     const sessions = await db
       .select({
         id: jobSessions.id,
+        jobStatus: jobs.status,
         label: jobSessions.label,
         venue: jobSessions.venue,
         startsAt: jobSessions.startsAt,
@@ -254,6 +304,10 @@ export async function syncJobSessionsToCalendarBestEffort(
       .where(and(eq(jobs.id, jobId), eq(jobs.studioId, studioId)));
 
     await runWithTokenRecovery(userId, connection, async (accessToken) => {
+      if (sessions.some((session) => session.jobStatus === "CANCELLED")) {
+        await removeCalendarEvents(accessToken, sessions);
+        return;
+      }
       for (const session of sessions) {
         const eventId = await upsertGoogleCalendarEvent(
           accessToken,
