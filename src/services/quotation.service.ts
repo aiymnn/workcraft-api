@@ -683,6 +683,22 @@ export async function updateQuotation(
     await assertJobInStudio(studioId, input.jobId);
   }
 
+  // A converted quote is the booking record of its job: its status and client
+  // must stay in step with the job (the UI hides these; the API enforces it).
+  const statusChanging =
+    input.status !== undefined && input.status !== existing.status;
+  const clientChanging =
+    input.clientId !== undefined && input.clientId !== existing.clientId;
+  if (statusChanging || clientChanging) {
+    const convertedJobId = await findJobIdForQuotation(studioId, id);
+    if (convertedJobId != null) {
+      throw new QuotationServiceError(
+        "This quotation was converted to a job, so its status and client can't change. Update the job instead.",
+        409,
+      );
+    }
+  }
+
   const hasNested =
     input.lineItems !== undefined ||
     input.sessions !== undefined ||
@@ -693,6 +709,14 @@ export async function updateQuotation(
   if (input.clientId !== undefined) headerUpdates.clientId = input.clientId;
   if (input.jobId !== undefined) headerUpdates.jobId = input.jobId;
   if (input.status !== undefined) headerUpdates.status = input.status;
+  // Keep "accepted when / by whom" true to the status.
+  if (statusChanging && input.status === "ACCEPTED") {
+    headerUpdates.acceptedVia = "STAFF";
+    headerUpdates.acceptedAt = new Date();
+  } else if (statusChanging && existing.status === "ACCEPTED") {
+    headerUpdates.acceptedVia = null;
+    headerUpdates.acceptedAt = null;
+  }
   if (input.currency !== undefined) headerUpdates.currency = input.currency;
   if (input.intro !== undefined) headerUpdates.intro = emptyToNull(input.intro);
   if (input.notes !== undefined) headerUpdates.notes = emptyToNull(input.notes);

@@ -48,7 +48,15 @@ export const sessionSchema = z.object({
   endsAt: optionalDateTime,
   venue: z.string().trim().max(255).optional().nullable(),
   sortOrder: z.number().int().min(0).optional(),
-});
+}).refine(
+  (session) => {
+    if (!session.startsAt || !session.endsAt) return true;
+    const start = new Date(session.startsAt).getTime();
+    const end = new Date(session.endsAt).getTime();
+    return Number.isNaN(start) || Number.isNaN(end) || end >= start;
+  },
+  { message: "A session cannot end before it starts.", path: ["endsAt"] },
+);
 
 export const paymentRowSchema = z.object({
   label: z.string().trim().min(1).max(200),
