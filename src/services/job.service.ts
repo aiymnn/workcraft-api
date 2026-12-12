@@ -144,6 +144,7 @@ async function assertClientInStudio(studioId: number, clientId: number) {
 async function assertQuotationInStudio(
   studioId: number,
   quotationId: number | null | undefined,
+  currentJobId?: number,
 ) {
   if (quotationId == null) return;
   const rows = await db
@@ -155,6 +156,18 @@ async function assertQuotationInStudio(
     .limit(1);
   if (!rows[0]) {
     throw new JobServiceError("Quotation not found in this studio.", 400);
+  }
+  // One quotation books one job (unique key): say so instead of a 500.
+  const [owner] = await db
+    .select({ id: jobs.id })
+    .from(jobs)
+    .where(and(eq(jobs.quotationId, quotationId), eq(jobs.studioId, studioId)))
+    .limit(1);
+  if (owner && owner.id !== currentJobId) {
+    throw new JobServiceError(
+      "That quotation is already linked to another job.",
+      409,
+    );
   }
 }
 
@@ -677,9 +690,28 @@ export async function updateJob(
 
   if (input.clientId !== undefined && input.clientId !== existing.clientId) {
     await assertClientInStudio(studioId, input.clientId);
+    // Invoices and the source quotation name the client: moving the job to
+    // someone else would leave them billing the wrong person.
+    const [billed] = await db
+      .select({ id: invoices.id })
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.studioId, studioId),
+          eq(invoices.jobId, id),
+          ne(invoices.status, "VOID"),
+        ),
+      )
+      .limit(1);
+    if (billed || existing.quotationId != null) {
+      throw new JobServiceError(
+        "This job already has an invoice or a quotation for this client, so the client can't change. Cancel it and book the new client separately.",
+        409,
+      );
+    }
   }
   if (input.quotationId !== undefined) {
-    await assertQuotationInStudio(studioId, input.quotationId);
+    await assertQuotationInStudio(studioId, input.quotationId, id);
   }
 
   const hasNested =

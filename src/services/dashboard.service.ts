@@ -179,11 +179,13 @@ async function loadAttention(
     })
     .from(invoiceMilestones)
     .innerJoin(invoices, eq(invoiceMilestones.invoiceId, invoices.id))
+    .innerJoin(jobs, eq(invoices.jobId, jobs.id))
     .leftJoin(payments, eq(payments.milestoneId, invoiceMilestones.id))
     .where(
       and(
         eq(invoices.studioId, studioId),
         notInArray(invoices.status, ["VOID", "PAID"]),
+        ne(jobs.status, "CANCELLED"),
         lte(invoiceMilestones.dueDate, windowEnd),
       ),
     )
@@ -232,8 +234,11 @@ async function loadUnpaidMilestones(
     })
     .from(invoiceMilestones)
     .innerJoin(invoices, eq(invoiceMilestones.invoiceId, invoices.id))
+    .innerJoin(jobs, eq(invoices.jobId, jobs.id))
     .leftJoin(payments, eq(payments.milestoneId, invoiceMilestones.id))
-    .where(eq(invoices.studioId, studioId));
+    .where(
+      and(eq(invoices.studioId, studioId), ne(jobs.status, "CANCELLED")),
+    );
 
   const settled = new Set<number>();
   const open = new Map<number, string>();

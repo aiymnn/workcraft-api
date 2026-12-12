@@ -53,6 +53,7 @@ export async function createPortalCheckout(
       id: invoices.id,
       number: invoices.number,
       jobId: invoices.jobId,
+      status: invoices.status,
     })
     .from(invoices)
     .where(
@@ -65,6 +66,9 @@ export async function createPortalCheckout(
     .limit(1);
   const invoice = invoiceRows[0];
   if (!invoice) throw new MoneyServiceError("Invoice not found.", 404);
+  if (invoice.status === "VOID") {
+    throw new MoneyServiceError("This invoice was cancelled.", 409);
+  }
 
   const milestones = await db
     .select()
@@ -88,7 +92,10 @@ export async function createPortalCheckout(
           .where(inArray(payments.milestoneId, milestoneIds));
 
   const paidMilestoneIds = new Set(
-    paymentRows.filter((p) => p.status === "PAID").map((p) => p.milestoneId),
+    // Written-off milestones are settled too: never charge the client for them.
+    paymentRows
+      .filter((p) => p.status === "PAID" || p.status === "WRITTEN_OFF")
+      .map((p) => p.milestoneId),
   );
   const outstanding = selected.filter((m) => !paidMilestoneIds.has(m.id));
   const amount = outstanding.reduce((sum, m) => sum + toAmount(m.amount), 0);
