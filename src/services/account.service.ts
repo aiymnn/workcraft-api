@@ -6,7 +6,10 @@ import { emailChangeTokens } from "../db/schema/email_change_tokens.js";
 import { userOauthConnections } from "../db/schema/user_sessions.js";
 import { getPrimaryStudioMembership } from "../auth/auth.service.js";
 import { hashPassword, verifyPassword } from "../auth/password.js";
-import { revokeAllUserSessions } from "../auth/session.service.js";
+import {
+  revokeAllUserSessions,
+  revokeOtherUserSessions,
+} from "../auth/session.service.js";
 import { env } from "../config/env.js";
 import { isSmtpConfigured, MailerError, sendMail } from "../lib/mailer.js";
 import {
@@ -241,6 +244,7 @@ export async function changeAccountPassword(
   userId: number,
   currentPassword: string,
   newPassword: string,
+  currentSessionId?: string,
 ) {
   const rows = await db
     .select({ passwordHash: users.passwordHash })
@@ -271,12 +275,14 @@ export async function changeAccountPassword(
   const passwordHash = await hashPassword(newPassword);
   await db.transaction(async (tx) => {
     await tx.update(users).set({ passwordHash }).where(eq(users.id, userId));
+    // Anyone signed in with the old password (other devices) is signed out.
+    await revokeOtherUserSessions(userId, currentSessionId, tx);
     await recordAudit(tx, {
       action: "account.password_changed",
       module: "account",
       entityType: "user",
       entityId: userId,
-      summary: "Changed own password",
+      summary: "Changed own password (other devices signed out)",
     });
   });
 
@@ -377,8 +383,11 @@ export async function requestEmailChange(
     newEmail: email,
     expiresAt,
     emailSent,
-    /** Returned only when SMTP is off, so the change is still completable. */
-    confirmUrl: emailSent ? null : confirmUrl,
+    /**
+     * Returned only outside production when SMTP is off, so dev can finish
+     * the change. In production the link must come from the new mailbox.
+     */
+    confirmUrl: emailSent || env.APP_ENV === "production" ? null : confirmUrl,
   };
 }
 

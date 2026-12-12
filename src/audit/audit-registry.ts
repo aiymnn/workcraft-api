@@ -24,6 +24,7 @@ export const AUDIT_REGISTRY: Record<string, AuditRouteStatus> = {
   "POST /api/account/footage-portal": { status: "audited", action: "account.footage_portal_changed" },
   "POST /api/auth/login": { status: "audited", action: "auth.login" },
   "POST /api/auth/login/2fa": { status: "audited", action: "auth.login" },
+  "POST /api/auth/logout": { status: "audited", action: "auth.logout" },
   "POST /api/calendar/crew-schedule/pdf": { status: "exempt", reason: "Read-only PDF export; no data changes." },
   "POST /api/clients": { status: "audited", action: "client.created" },
   "PATCH /api/clients/:id": { status: "audited", action: "client.updated" },

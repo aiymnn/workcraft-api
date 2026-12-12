@@ -11,6 +11,17 @@ import {
 } from "../auth/auth.middleware.js";
 import { validateBody } from "../middleware/validation.middleware.js";
 import { loginSchema, loginTwoFactorSchema } from "../auth/auth.schema.js";
+import { verifyTwoFactorToken } from "../auth/jwt.js";
+import { revokeUserSession } from "../auth/session.service.js";
+import { recordAudit } from "../audit/audit.service.js";
+import { db } from "../db/database.js";
+import {
+  clearFailures,
+  LOGIN_LIMITS,
+  loginKeys,
+  recordFailure,
+  retryAfterSeconds,
+} from "../auth/login-throttle.js";
 
 const router = Router();
 
@@ -48,37 +59,113 @@ function respondLoginError(error: unknown, res: Response) {
   });
 }
 
-router.post("/login", validateBody(loginSchema), async (req, res) => {
-  try {
-    const { email, password } = req.body;
+function tooManyAttempts(res: Response, retryAfter: number) {
+  res.setHeader("Retry-After", String(retryAfter));
+  const minutes = Math.ceil(retryAfter / 60);
+  return res.status(429).json({
+    status: "error",
+    message: `Too many sign-in attempts. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`,
+  });
+}
 
+/** Only wrong credentials count toward a lock — not server errors. */
+function isCredentialFailure(error: unknown) {
+  return (
+    error instanceof Error &&
+    (error.message === "Invalid email or password." ||
+      error.message === "That code is not valid. Try the next one.")
+  );
+}
+
+router.post("/login", validateBody(loginSchema), async (req, res) => {
+  const { email, password } = req.body;
+  const ip = req.ip ?? "unknown";
+  const pairKey = loginKeys.emailAndIp(email, ip);
+  const ipKey = loginKeys.ip(ip);
+
+  const wait = Math.max(
+    retryAfterSeconds(pairKey, LOGIN_LIMITS.emailAndIp),
+    retryAfterSeconds(ipKey, LOGIN_LIMITS.ip),
+  );
+  if (wait > 0) return tooManyAttempts(res, wait);
+
+  try {
     const result = await authenticateUser(email, password, loginContext(req));
+    clearFailures(pairKey);
 
     return res.status(200).json({
       status: "success",
       data: result,
     });
   } catch (error) {
+    if (isCredentialFailure(error)) {
+      recordFailure(pairKey);
+      recordFailure(ipKey);
+    }
     return respondLoginError(error, res);
   }
 });
 
 router.post("/login/2fa", validateBody(loginTwoFactorSchema), async (req, res) => {
-  try {
-    const { tempToken, code } = req.body;
+  const { tempToken, code } = req.body;
+  const ipKey = loginKeys.ip(req.ip ?? "unknown");
 
+  let userKey: string | null = null;
+  try {
+    userKey = loginKeys.twoFactorUser(verifyTwoFactorToken(tempToken).userId);
+  } catch {
+    // Expired/invalid temp token: the service answers with the right message.
+  }
+
+  const wait = Math.max(
+    userKey ? retryAfterSeconds(userKey, LOGIN_LIMITS.twoFactorUser) : 0,
+    retryAfterSeconds(ipKey, LOGIN_LIMITS.ip),
+  );
+  if (wait > 0) return tooManyAttempts(res, wait);
+
+  try {
     const result = await completeTwoFactorLogin(
       tempToken,
       code,
       loginContext(req),
     );
+    if (userKey) clearFailures(userKey);
 
     return res.status(200).json({
       status: "success",
       data: result,
     });
   } catch (error) {
+    if (isCredentialFailure(error)) {
+      if (userKey) recordFailure(userKey);
+      recordFailure(ipKey);
+    }
     return respondLoginError(error, res);
+  }
+});
+
+/** Ends this device's session on the server, so the token stops working. */
+router.post("/logout", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (req.userId && req.sessionId) {
+      await revokeUserSession(req.userId, req.sessionId);
+      await recordAudit(db, {
+        studioId: req.studioId ?? null,
+        actorUserId: req.userId,
+        action: "auth.logout",
+        module: "auth",
+        entityType: "user",
+        entityId: req.userId,
+        summary: "Signed out",
+      });
+    }
+    return res.status(200).json({ status: "success", data: { signedOut: true } });
+  } catch (error) {
+    console.error("Logout error:", error);
+    return res.status(500).json({
+      status: "error",
+      message: "Unable to sign out.",
+    });
   }
 });
 

@@ -5,7 +5,7 @@ import { studioMembers } from "../db/schema/studio_members.js";
 import { studios } from "../db/schema/studios.js";
 import { roles } from "../db/schema/roles.js";
 import { userRoles } from "../db/schema/user_roles.js";
-import { verifyPassword } from "./password.js";
+import { burnPasswordCheck, verifyPassword } from "./password.js";
 import { getUserPermissionNames } from "./permission.service.js";
 import {
   accessTokenLifetimeSeconds,
@@ -158,22 +158,25 @@ export async function authenticateUser(
   const user = userResult[0];
 
   if (!user) {
+    await burnPasswordCheck(password);
     await auditLoginFailure("unknown_email", { email });
     throw new Error("Invalid email or password.");
   }
 
   const userLabel = `${user.name} <${user.email}>`;
 
-  if (user.status !== "ACTIVE") {
-    await auditLoginFailure("inactive_account", { email, userId: user.id, userLabel });
-    throw new Error("User account is inactive.");
-  }
-
+  // Check the password before saying anything about the account, so a
+  // stranger can't learn which emails exist or are deactivated.
   const passwordValid = await verifyPassword(password, user.passwordHash);
 
   if (!passwordValid) {
     await auditLoginFailure("wrong_password", { email, userId: user.id, userLabel });
     throw new Error("Invalid email or password.");
+  }
+
+  if (user.status !== "ACTIVE") {
+    await auditLoginFailure("inactive_account", { email, userId: user.id, userLabel });
+    throw new Error("User account is inactive.");
   }
 
   let membership: Awaited<ReturnType<typeof membershipOrPlatformAdmin>>;

@@ -98,6 +98,7 @@ export async function changePasswordController(
       userId,
       req.body.currentPassword,
       req.body.newPassword,
+      req.sessionId,
     );
     return res.status(200).json({ status: "success", data: result });
   } catch (error) {

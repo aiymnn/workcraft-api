@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
 import { db } from "../db/database.js";
 import { userSessions } from "../db/schema/user_sessions.js";
 
@@ -60,4 +60,37 @@ export async function revokeAllUserSessions(userId: number) {
   }
 
   return { revoked: active.length };
+}
+
+/** End one session (this device's sign out). */
+export async function revokeUserSession(userId: number, sessionId: string) {
+  await db
+    .update(userSessions)
+    .set({ revokedAt: new Date() })
+    .where(
+      and(
+        eq(userSessions.userId, userId),
+        eq(userSessions.refreshTokenHash, hashSessionId(sessionId)),
+        isNull(userSessions.revokedAt),
+      ),
+    );
+}
+
+/** Sign out every other device; the session making the request stays. */
+export async function revokeOtherUserSessions(
+  userId: number,
+  keepSessionId: string | undefined,
+  executor: Pick<typeof db, "update"> = db,
+) {
+  const conditions = [
+    eq(userSessions.userId, userId),
+    isNull(userSessions.revokedAt),
+  ];
+  if (keepSessionId) {
+    conditions.push(ne(userSessions.refreshTokenHash, hashSessionId(keepSessionId)));
+  }
+  await executor
+    .update(userSessions)
+    .set({ revokedAt: new Date() })
+    .where(and(...conditions));
 }
