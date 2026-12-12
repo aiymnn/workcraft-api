@@ -333,6 +333,19 @@ export async function setUserRole(
     )
     .limit(1);
   const member = memberRows[0];
+  // Replacing roles would silently strip SYSTEM_ADMIN from a platform admin.
+  const targetIsAdmin = await db
+    .select({ id: userRoles.userId })
+    .from(userRoles)
+    .innerJoin(roles, eq(userRoles.roleId, roles.id))
+    .where(and(eq(userRoles.userId, userId), eq(roles.name, "SYSTEM_ADMIN")))
+    .limit(1);
+  if (targetIsAdmin[0]) {
+    throw new PlatformServiceError(
+      "System Admin is platform-only; their role cannot be changed here.",
+      400,
+    );
+  }
   if (!member) {
     throw new PlatformServiceError(
       "Give this person studio access before choosing a role.",

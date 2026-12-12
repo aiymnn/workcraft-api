@@ -7,6 +7,7 @@ import {
 import { userHasPermission } from "../auth/permission.service.js";
 import { db } from "../db/database.js";
 import { roles } from "../db/schema/roles.js";
+import { studioMembers } from "../db/schema/studio_members.js";
 import { userRoles } from "../db/schema/user_roles.js";
 import {
   auditFacets,
@@ -31,7 +32,18 @@ async function resolveScope(req: AuthenticatedRequest): Promise<AuditScope | nul
   if (admin[0]) return { studioId: null };
 
   if (!req.studioId) return null;
-  if (req.studioAccess === "OWNER") return { studioId: req.studioId };
+  // Read membership live: the token's studio/access claims stay as they were
+  // at sign-in, so a demoted Owner or removed member must not keep access.
+  const membership = await db
+    .select({ access: studioMembers.access })
+    .from(studioMembers)
+    .where(
+      and(eq(studioMembers.studioId, req.studioId), eq(studioMembers.userId, userId)),
+    )
+    .limit(1);
+  const access = membership[0]?.access;
+  if (!access) return null;
+  if (access === "OWNER") return { studioId: req.studioId };
   if (await userHasPermission(userId, "audit.view")) {
     return { studioId: req.studioId };
   }

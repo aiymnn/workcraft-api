@@ -4,6 +4,7 @@ import { users } from "../db/schema/users.js";
 import { userRoles } from "../db/schema/user_roles.js";
 import { roles } from "../db/schema/roles.js";
 import { hashPassword } from "../auth/password.js";
+import { revokeOtherUserSessions } from "../auth/session.service.js";
 
 import { diffChanges, recordAudit } from "../audit/audit.service.js";
 
@@ -287,6 +288,7 @@ async function getListedUserById(userId: number): Promise<ListedUser | null> {
 export async function updateUser(
   userId: number,
   input: UpdateUserInput,
+  actorUserId?: number,
 ): Promise<ListedUser> {
   if (
     input.name === undefined &&
@@ -346,6 +348,26 @@ export async function updateUser(
   if (input.status !== undefined) {
     if (input.status !== "ACTIVE" && input.status !== "INACTIVE") {
       throw new UserServiceError("Status must be ACTIVE or INACTIVE.", 400);
+    }
+
+    if (input.status === "INACTIVE" && existingUser.status === "ACTIVE") {
+      if (actorUserId === userId) {
+        throw new UserServiceError("You cannot deactivate your own account.", 403);
+      }
+      if (existingUser.roles.includes("SYSTEM_ADMIN")) {
+        const activeAdmins = await db
+          .select({ total: count() })
+          .from(userRoles)
+          .innerJoin(roles, eq(userRoles.roleId, roles.id))
+          .innerJoin(users, eq(userRoles.userId, users.id))
+          .where(and(eq(roles.name, "SYSTEM_ADMIN"), eq(users.status, "ACTIVE")));
+        if (Number(activeAdmins[0]?.total ?? 0) <= 1) {
+          throw new UserServiceError(
+            "This is the last active System Admin and cannot be deactivated.",
+            409,
+          );
+        }
+      }
     }
 
     updates.status = input.status;
@@ -446,6 +468,12 @@ export async function updateUser(
         changes,
         metadata: { passwordReset: Boolean(updates.passwordHash) },
       });
+    }
+
+    // Deactivating an account or resetting its password ends every session
+    // it has (sign-in tokens die with their session row).
+    if (updates.status === "INACTIVE" || updates.passwordHash) {
+      await revokeOtherUserSessions(userId, undefined, tx);
     }
 
     if (nextRoleIds !== undefined) {
