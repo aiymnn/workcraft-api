@@ -17,6 +17,7 @@ import {
 } from "../db/schema/option_lists.js";
 import { jobs, jobSessions, sessionCrew } from "../db/schema/jobs.js";
 import { hashPassword } from "../auth/password.js";
+import { revokeOtherUserSessions } from "../auth/session.service.js";
 import type { StudioAccess } from "../auth/jwt.js";
 
 import { diffChanges, recordAudit } from "../audit/audit.service.js";
@@ -35,6 +36,12 @@ function emptyToNull(value: string | null | undefined) {
   if (value === undefined || value === null) return null;
   const trimmed = value.trim();
   return trimmed === "" ? null : trimmed;
+}
+
+function isDuplicateEntry(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { code, cause } = error as { code?: string; cause?: unknown };
+  return code === "ER_DUP_ENTRY" || (cause !== undefined && isDuplicateEntry(cause));
 }
 
 type CraftSummary = { id: number; label: string };
@@ -126,6 +133,21 @@ async function resolvePlatformRoleName(
     throw new TeamServiceError(`Platform role ${roleName} not found.`, 500);
   }
   return role.id;
+}
+
+/** The caller's access in this studio, read from the DB (token claims can be stale). */
+async function actorStudioAccess(
+  studioId: number,
+  userId: number,
+): Promise<StudioAccess | null> {
+  const rows = await db
+    .select({ access: studioMembers.access })
+    .from(studioMembers)
+    .where(
+      and(eq(studioMembers.studioId, studioId), eq(studioMembers.userId, userId)),
+    )
+    .limit(1);
+  return (rows[0]?.access as StudioAccess | undefined) ?? null;
 }
 
 async function systemAdminUserIds(): Promise<number[]> {
@@ -364,6 +386,12 @@ export async function createTeamMember(
     }
 
     return newMemberId;
+  }).catch((error: unknown) => {
+    // Two adds with the same email at once: the unique index wins the race.
+    if (isDuplicateEntry(error)) {
+      throw new TeamServiceError("A user with this email already exists.", 409);
+    }
+    throw error;
   });
 
   const created = await getTeamMember(studioId, memberId);
@@ -380,16 +408,25 @@ export async function updateTeamMember(
     access?: "ADMIN" | "MEMBER";
     craftItemIds?: number[];
   },
+  actorUserId: number,
 ) {
   const existing = await getTeamMember(studioId, memberId);
   if (!existing) {
     throw new TeamServiceError("Team member not found.", 404);
   }
 
-  if (existing.access === "OWNER") {
-    if (input.access !== undefined) {
-      throw new TeamServiceError("Owner access cannot be changed.", 400);
-    }
+  // The edit dialog always sends access; only a different value is a change.
+  const accessChanges =
+    input.access !== undefined && input.access !== existing.access;
+
+  if (existing.access === "OWNER" && accessChanges) {
+    throw new TeamServiceError("Owner access cannot be changed.", 400);
+  }
+
+  // Only the Owner changes Access (docs/features/team.md); an Admin with
+  // team.manage could otherwise demote other Admins or promote Members.
+  if (accessChanges && (await actorStudioAccess(studioId, actorUserId)) !== "OWNER") {
+    throw new TeamServiceError("Only the studio Owner can change access.", 403);
   }
 
   const craftItemIds =
@@ -400,7 +437,9 @@ export async function updateTeamMember(
     await assertCraftItemIds(studioId, craftItemIds);
   }
 
-  const nextAccess = input.access;
+  // Unchanged access leaves the platform role alone, so a custom role set on
+  // Platform Users survives a name or craft edit here.
+  const nextAccess = accessChanges ? input.access : undefined;
   const nextRoleId =
     nextAccess !== undefined && existing.access !== "OWNER"
       ? await resolvePlatformRoleName(nextAccess)
@@ -490,13 +529,20 @@ export async function updateTeamMember(
   return updated;
 }
 
-export async function removeTeamMember(studioId: number, memberId: number) {
+export async function removeTeamMember(
+  studioId: number,
+  memberId: number,
+  actorUserId: number,
+) {
   const existing = await getTeamMember(studioId, memberId);
   if (!existing) {
     throw new TeamServiceError("Team member not found.", 404);
   }
   if (existing.access === "OWNER") {
     throw new TeamServiceError("Cannot remove the studio owner.", 400);
+  }
+  if (existing.userId === actorUserId) {
+    throw new TeamServiceError("You can't remove yourself from the team.", 400);
   }
 
   await db.transaction(async (tx) => {
@@ -505,6 +551,21 @@ export async function removeTeamMember(studioId: number, memberId: number) {
       .where(
         and(eq(studioMembers.id, memberId), eq(studioMembers.studioId, studioId)),
       );
+
+    // The JWT carries studioId and permissions come from user_roles, so a
+    // removed member's open tokens would keep full access until they expire.
+    // End every session and drop the role the Team page granted, unless the
+    // person still belongs to another studio.
+    await revokeOtherUserSessions(existing.userId, undefined, tx);
+    const otherMemberships = await tx
+      .select({ id: studioMembers.id })
+      .from(studioMembers)
+      .where(eq(studioMembers.userId, existing.userId))
+      .limit(1);
+    if (otherMemberships.length === 0) {
+      await tx.delete(userRoles).where(eq(userRoles.userId, existing.userId));
+    }
+
     await recordAudit(tx, {
       studioId,
       action: "team_member.removed",
