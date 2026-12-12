@@ -121,7 +121,7 @@ async function findConflicts(
   assetId: number,
   startsAt: Date,
   endsAt: Date,
-  excludeJobId?: number | null,
+  excludeJobIds: (number | null | undefined)[] = [],
 ) {
   const conditions: SQL[] = [
     eq(equipmentBookings.studioId, studioId),
@@ -129,8 +129,10 @@ async function findConflicts(
     lt(equipmentBookings.startsAt, endsAt),
     gt(equipmentBookings.endsAt, startsAt),
   ];
-  if (excludeJobId != null) {
-    conditions.push(ne(equipmentBookings.jobId, excludeJobId));
+  for (const excludeJobId of excludeJobIds) {
+    if (excludeJobId != null) {
+      conditions.push(ne(equipmentBookings.jobId, excludeJobId));
+    }
   }
 
   return db
@@ -151,14 +153,16 @@ async function syncBookingForJob(
   assetId: number,
   jobId: number,
   tx: Tx,
+  leavingJobId?: number | null,
 ) {
   const window = await jobSessionWindow(jobId);
+  // The kit is leaving its previous job, so that job's booking isn't a clash.
   const conflicts = await findConflicts(
     studioId,
     assetId,
     window.startsAt,
     window.endsAt,
-    jobId,
+    [jobId, leavingJobId],
   );
   if (conflicts.length > 0) {
     const labels = conflicts
@@ -170,14 +174,8 @@ async function syncBookingForJob(
     );
   }
 
-  await tx
-    .delete(equipmentBookings)
-    .where(
-      and(
-        eq(equipmentBookings.equipmentAssetId, assetId),
-        eq(equipmentBookings.jobId, jobId),
-      ),
-    );
+  // One asset sits on one job at a time: replace whatever it was booked for.
+  await clearBookingsForAsset(assetId, tx);
 
   await tx.insert(equipmentBookings).values({
     studioId,
@@ -379,7 +377,7 @@ export async function updateEquipment(
       );
 
     if (nextStatus === "ON_JOB" && nextJobId != null) {
-      await syncBookingForJob(studioId, id, nextJobId, tx);
+      await syncBookingForJob(studioId, id, nextJobId, tx, existing.jobId);
     } else if (
       nextStatus !== "ON_JOB" ||
       nextJobId == null
@@ -452,5 +450,5 @@ export async function listEquipmentConflicts(
   endsAt: Date,
   excludeJobId?: number | null,
 ) {
-  return findConflicts(studioId, assetId, startsAt, endsAt, excludeJobId);
+  return findConflicts(studioId, assetId, startsAt, endsAt, [excludeJobId]);
 }

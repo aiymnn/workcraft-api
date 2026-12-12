@@ -1,12 +1,19 @@
 import * as z from "zod";
+import { optionalPhoneSchema } from "./phone.schema.js";
 
 export const updateStudioSchema = z.object({
   name: z.string().trim().min(1).max(200).optional(),
   ssm: z.string().trim().max(64).optional().nullable(),
   tin: z.string().trim().max(64).optional().nullable(),
   address: z.string().trim().max(4000).optional().nullable(),
-  phone: z.string().trim().max(32).optional().nullable(),
-  email: z.string().trim().max(255).optional().nullable(),
+  phone: optionalPhoneSchema,
+  email: z
+    .union([
+      z.literal(""),
+      z.string().trim().email("Enter a valid email address.").max(255),
+    ])
+    .optional()
+    .nullable(),
   bizType: z.enum(["SOLE_PROP", "SDN_BHD"]).optional().nullable(),
   logoUrl: z.string().trim().max(512).optional().nullable(),
   payToBank: z.string().trim().max(100).optional().nullable(),

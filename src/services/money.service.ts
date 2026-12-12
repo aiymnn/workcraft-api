@@ -8,6 +8,7 @@ import {
   inArray,
   isNull,
   lt,
+  ne,
   sql,
   type SQL,
 } from "drizzle-orm";
@@ -141,6 +142,51 @@ async function resolvePaymentMilestone(studioId: number, milestoneId: number) {
     );
   }
   return { jobId: row.jobId };
+}
+
+/** Money received can't be dated after today (one day of slack for time zones). */
+function assertNotFutureDay(date: Date, message: string) {
+  const latest = Date.now() + 24 * 60 * 60 * 1000;
+  if (date.getTime() > latest) {
+    throw new MoneyServiceError(message, 400);
+  }
+}
+
+/**
+ * A paid payment may not push its milestone past the milestone amount.
+ * Money and job totals disagree otherwise (the job caps at the milestone, the
+ * ledger counts the full payment).
+ */
+async function assertPaymentFitsMilestone(
+  milestoneId: number,
+  amount: string,
+  excludePaymentId?: number,
+) {
+  const [milestone] = await db
+    .select({ amount: invoiceMilestones.amount, label: invoiceMilestones.label })
+    .from(invoiceMilestones)
+    .where(eq(invoiceMilestones.id, milestoneId))
+    .limit(1);
+  if (!milestone) return;
+
+  const conditions: SQL[] = [
+    eq(payments.milestoneId, milestoneId),
+    eq(payments.status, "PAID"),
+  ];
+  if (excludePaymentId != null) conditions.push(ne(payments.id, excludePaymentId));
+  const [paid] = await db
+    .select({ total: sql<string>`COALESCE(SUM(${payments.amount}), 0)` })
+    .from(payments)
+    .where(and(...conditions));
+
+  const remaining = Number(milestone.amount) - Number(paid?.total ?? 0);
+  if (Number(amount) > remaining + 0.005) {
+    const left = Math.max(0, remaining).toFixed(2);
+    throw new MoneyServiceError(
+      `This payment is more than what is left on "${milestone.label}" (RM ${left}). Record the extra on another milestone or raise a new invoice.`,
+      400,
+    );
+  }
 }
 
 async function allocateInvoiceNumber(studioId: number, tx: Tx) {
@@ -515,6 +561,10 @@ export async function createPayment(
     );
   }
 
+  if ((input.status ?? "UNPAID") === "PAID") {
+    await assertPaymentFitsMilestone(input.milestoneId, input.amount);
+  }
+
   const values = {
     studioId,
     jobId: milestone.jobId,
@@ -597,6 +647,16 @@ export async function updatePayment(
 
   if (Object.keys(updates).length === 0) {
     throw new MoneyServiceError("At least one field is required to update.", 400);
+  }
+
+  const nextStatus = updates.status ?? existing.status;
+  const nextMilestoneId = updates.milestoneId ?? existing.milestoneId;
+  if (nextStatus === "PAID" && nextMilestoneId != null) {
+    await assertPaymentFitsMilestone(
+      nextMilestoneId,
+      String(updates.amount ?? existing.amount),
+      id,
+    );
   }
 
   await db.transaction(async (tx) => {
@@ -910,12 +970,14 @@ export async function createOtherIncome(
     notes?: string | null;
   },
 ) {
+  const receivedAt = parseDate(input.receivedAt, true)!;
+  assertNotFutureDay(receivedAt, "Income can't be dated in the future.");
   const values = {
     studioId,
     amount: input.amount,
     categoryItemId: input.categoryItemId ?? null,
     countsTowardProfit: input.countsTowardProfit ?? true,
-    receivedAt: parseDate(input.receivedAt, true)!,
+    receivedAt,
     notes: emptyToNull(input.notes),
   };
   const incomeId = await db.transaction(async (tx) => {
@@ -1186,9 +1248,9 @@ async function resolveCrewPayoutCategoryId(studioId: number, tx: Tx) {
         isNull(optionItems.retiredAt),
       ),
     );
-  const match = rows.find((row) =>
-    /crew\s*payout/i.test(row.label),
-  );
+  const match =
+    rows.find((row) => /crew\s*payout/i.test(row.label)) ??
+    rows.find((row) => /freelancer|subcontract/i.test(row.label));
   return match?.id ?? null;
 }
 

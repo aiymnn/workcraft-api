@@ -786,6 +786,17 @@ export async function updateJob(
       replaced.deliverables = input.deliverables.length;
     if (input.contracts !== undefined) replaced.contracts = input.contracts.length;
     const label = existing.number ?? `Job #${id}`;
+    // Say what actually changed instead of a generic "Updated job".
+    const touched: string[] = [];
+    if (changes && Object.keys(changes).length > 0) touched.push("details");
+    if (input.sessions !== undefined) touched.push("sessions");
+    if (input.checklistItems !== undefined) touched.push("checklist");
+    if (input.deliverables !== undefined) touched.push("deliverables");
+    if (input.contracts !== undefined) touched.push("contracts");
+    const touchedText =
+      touched.length > 1
+        ? `${touched.slice(0, -1).join(", ")} and ${touched[touched.length - 1]}`
+        : touched[0];
     await recordAudit(tx, {
       studioId,
       action: changes?.status ? "job.status_changed" : "job.updated",
@@ -795,7 +806,9 @@ export async function updateJob(
       entityLabel: label,
       summary: changes?.status
         ? `Changed job ${label} from ${String(changes.status.from)} to ${String(changes.status.to)}`
-        : `Updated job ${label}`,
+        : touchedText && touchedText !== "details"
+          ? `Updated ${touchedText} on job ${label}`
+          : `Updated job ${label}`,
       changes,
       metadata: Object.keys(replaced).length > 0 ? { replaced } : {},
     });
