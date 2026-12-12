@@ -128,12 +128,16 @@ export function formatJobNumber(id: number, at = new Date()) {
 
 async function assertClientInStudio(studioId: number, clientId: number) {
   const rows = await db
-    .select({ id: clients.id })
+    .select({ id: clients.id, retiredAt: clients.retiredAt })
     .from(clients)
     .where(and(eq(clients.id, clientId), eq(clients.studioId, studioId)))
     .limit(1);
   if (!rows[0]) {
     throw new JobServiceError("Client not found in this studio.", 400);
+  }
+  // Archived clients are hidden from every picker; new work can't land on them.
+  if (rows[0].retiredAt) {
+    throw new JobServiceError("This client was archived. Pick an active client.", 400);
   }
 }
 
@@ -671,7 +675,7 @@ export async function updateJob(
   const existing = await getJob(studioId, id);
   if (!existing) throw new JobServiceError("Job not found.", 404);
 
-  if (input.clientId !== undefined) {
+  if (input.clientId !== undefined && input.clientId !== existing.clientId) {
     await assertClientInStudio(studioId, input.clientId);
   }
   if (input.quotationId !== undefined) {

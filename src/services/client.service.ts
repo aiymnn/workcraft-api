@@ -348,6 +348,25 @@ export async function softDeleteClient(studioId: number, id: number) {
     return existing;
   }
 
+  // Archiving hides the client everywhere, with no restore in the app, so
+  // never hide someone who still has a live booking.
+  const [active] = await db
+    .select({ total: count() })
+    .from(jobs)
+    .where(
+      and(
+        eq(jobs.studioId, studioId),
+        eq(jobs.clientId, id),
+        eq(jobs.status, "CONFIRMED"),
+      ),
+    );
+  if (Number(active?.total ?? 0) > 0) {
+    throw new ClientServiceError(
+      "This client has confirmed jobs. Complete or cancel them before deleting the client.",
+      409,
+    );
+  }
+
   await db.transaction(async (tx) => {
     await tx
       .update(clients)
