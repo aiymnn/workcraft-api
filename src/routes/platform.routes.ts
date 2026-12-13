@@ -16,6 +16,7 @@ import {
   PlatformServiceError,
   setUserStudioAccess,
 } from "../services/platform.service.js";
+import { getMaintenance, setMaintenance } from "../services/maintenance.service.js";
 
 const router = Router();
 
@@ -29,6 +30,10 @@ const roleBodySchema = z.object({
   permissions: z.array(z.string()),
 });
 const roleUpdateSchema = roleBodySchema.partial();
+const maintenanceSchema = z.object({
+  enabled: z.boolean(),
+  message: z.string().trim().max(300).nullable().optional(),
+});
 const assignRoleSchema = z.object({ roleId: z.number().int().positive() });
 
 function idParam(value: unknown): number | null {
@@ -148,5 +153,27 @@ function respondError(
   console.error(fallback, error);
   return res.status(500).json({ status: "error", message: fallback });
 }
+
+router.get("/maintenance", async (_req, res) => {
+  try {
+    const data = await getMaintenance();
+    return res.status(200).json({ status: "success", data });
+  } catch (error) {
+    return respondError(error, res, "Unable to read maintenance mode.");
+  }
+});
+
+router.put(
+  "/maintenance",
+  validateBody(maintenanceSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const data = await setMaintenance(req.userId as number, req.body);
+      return res.status(200).json({ status: "success", data });
+    } catch (error) {
+      return respondError(error, res, "Unable to change maintenance mode.");
+    }
+  },
+);
 
 export default router;
