@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
+import { clientIp } from "../lib/client-ip.js";
 
 /** Who/where a request comes from; read by the audit recorder. */
 export interface AuditRequestContext {
@@ -23,7 +24,7 @@ export function auditContextMiddleware(
   storage.run(
     {
       requestId: randomUUID(),
-      ipAddress: req.ip ?? null,
+      ipAddress: clientIp(req),
       userAgent: typeof userAgent === "string" ? userAgent.slice(0, 512) : null,
     },
     next,
