@@ -15,6 +15,7 @@ import { verifyTwoFactorToken } from "../auth/jwt.js";
 import { revokeUserSession } from "../auth/session.service.js";
 import { recordAudit } from "../audit/audit.service.js";
 import { db } from "../db/database.js";
+import { clientIp } from "../lib/client-ip.js";
 import {
   clearFailures,
   LOGIN_LIMITS,
@@ -28,7 +29,7 @@ const router = Router();
 function loginContext(req: Request) {
   return {
     userAgent: req.headers["user-agent"] ?? null,
-    ipAddress: req.ip ?? null,
+    ipAddress: clientIp(req),
   };
 }
 
@@ -79,7 +80,7 @@ function isCredentialFailure(error: unknown) {
 
 router.post("/login", validateBody(loginSchema), async (req, res) => {
   const { email, password } = req.body;
-  const ip = req.ip ?? "unknown";
+  const ip = clientIp(req) ?? "unknown";
   const pairKey = loginKeys.emailAndIp(email, ip);
   const ipKey = loginKeys.ip(ip);
 
@@ -108,7 +109,7 @@ router.post("/login", validateBody(loginSchema), async (req, res) => {
 
 router.post("/login/2fa", validateBody(loginTwoFactorSchema), async (req, res) => {
   const { tempToken, code } = req.body;
-  const ipKey = loginKeys.ip(req.ip ?? "unknown");
+  const ipKey = loginKeys.ip(clientIp(req) ?? "unknown");
 
   let userKey: string | null = null;
   try {
