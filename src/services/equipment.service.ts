@@ -16,6 +16,17 @@ import { equipmentBookings } from "../db/schema/equipment_bookings.js";
 import { equipmentAssets } from "../db/schema/equipment_assets.js";
 import { jobSessions, jobs } from "../db/schema/jobs.js";
 import type { equipmentStatuses } from "../schemas/equipment.schema.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
+const EQUIPMENT_AUDIT_FIELDS = [
+  "name",
+  "category",
+  "serial",
+  "status",
+  "notes",
+  "jobId",
+  "crewContactId",
+] as const;
 
 export class EquipmentServiceError extends Error {
   constructor(
@@ -49,21 +60,28 @@ function emptyToNull(value: string | null | undefined) {
   return trimmed === "" ? null : trimmed;
 }
 
-async function assertJobInStudio(studioId: number, jobId: number) {
+/** A new job link must be this studio's job, and not a cancelled one. */
+async function assertAssignableJob(studioId: number, jobId: number) {
   const rows = await db
-    .select({ id: jobs.id, number: jobs.number })
+    .select({ id: jobs.id, status: jobs.status })
     .from(jobs)
     .where(and(eq(jobs.id, jobId), eq(jobs.studioId, studioId)))
     .limit(1);
   if (!rows[0]) {
     throw new EquipmentServiceError("Job not found for this studio.", 400);
   }
-  return rows[0];
+  if (rows[0].status === "CANCELLED") {
+    throw new EquipmentServiceError(
+      "That job is cancelled. Pick an active job.",
+      409,
+    );
+  }
 }
 
-async function assertCrewContactInStudio(studioId: number, crewId: number) {
+/** A new crew link must be this studio's contact, and not a retired one. */
+async function assertAssignableCrewContact(studioId: number, crewId: number) {
   const rows = await db
-    .select({ id: crewContacts.id })
+    .select({ id: crewContacts.id, retiredAt: crewContacts.retiredAt })
     .from(crewContacts)
     .where(
       and(eq(crewContacts.id, crewId), eq(crewContacts.studioId, studioId)),
@@ -75,6 +93,61 @@ async function assertCrewContactInStudio(studioId: number, crewId: number) {
       400,
     );
   }
+  if (rows[0].retiredAt) {
+    throw new EquipmentServiceError(
+      "That crew contact is retired. Pick an active freelancer.",
+      409,
+    );
+  }
+}
+
+/**
+ * The status decides which link an asset keeps: On job needs a job, With crew
+ * needs a crew contact, and every other status clears both. `input` holds what
+ * the request sent; `current` what the asset has now (nothing, on create).
+ */
+function resolveAssignment(
+  status: EquipmentStatus,
+  input: { jobId?: number | null; crewContactId?: number | null },
+  current: { jobId: number | null; crewContactId: number | null },
+) {
+  const jobId = input.jobId !== undefined ? input.jobId : current.jobId;
+  const crewContactId =
+    input.crewContactId !== undefined
+      ? input.crewContactId
+      : current.crewContactId;
+
+  if (status !== "ON_JOB" && input.jobId != null) {
+    throw status === "IN_REPAIR" || status === "RETIRED"
+      ? new EquipmentServiceError(
+          "Repairing or retired kit cannot be assigned to a job.",
+          409,
+        )
+      : new EquipmentServiceError(
+          "Only kit marked On job can be assigned to a job.",
+          400,
+        );
+  }
+  if (status !== "WITH_CREW" && input.crewContactId != null) {
+    throw new EquipmentServiceError(
+      "Only kit marked With crew can be assigned to a crew contact.",
+      400,
+    );
+  }
+  if (status === "ON_JOB" && jobId == null) {
+    throw new EquipmentServiceError("Pick a job for kit that is on a job.", 400);
+  }
+  if (status === "WITH_CREW" && crewContactId == null) {
+    throw new EquipmentServiceError(
+      "Pick a crew contact for kit that is with crew.",
+      400,
+    );
+  }
+
+  return {
+    jobId: status === "ON_JOB" ? jobId : null,
+    crewContactId: status === "WITH_CREW" ? crewContactId : null,
+  };
 }
 
 async function jobSessionWindow(jobId: number) {
@@ -110,7 +183,7 @@ async function findConflicts(
   assetId: number,
   startsAt: Date,
   endsAt: Date,
-  excludeJobId?: number | null,
+  excludeJobIds: (number | null | undefined)[] = [],
 ) {
   const conditions: SQL[] = [
     eq(equipmentBookings.studioId, studioId),
@@ -118,8 +191,10 @@ async function findConflicts(
     lt(equipmentBookings.startsAt, endsAt),
     gt(equipmentBookings.endsAt, startsAt),
   ];
-  if (excludeJobId != null) {
-    conditions.push(ne(equipmentBookings.jobId, excludeJobId));
+  for (const excludeJobId of excludeJobIds) {
+    if (excludeJobId != null) {
+      conditions.push(ne(equipmentBookings.jobId, excludeJobId));
+    }
   }
 
   return db
@@ -140,14 +215,16 @@ async function syncBookingForJob(
   assetId: number,
   jobId: number,
   tx: Tx,
+  leavingJobId?: number | null,
 ) {
   const window = await jobSessionWindow(jobId);
+  // The kit is leaving its previous job, so that job's booking isn't a clash.
   const conflicts = await findConflicts(
     studioId,
     assetId,
     window.startsAt,
     window.endsAt,
-    jobId,
+    [jobId, leavingJobId],
   );
   if (conflicts.length > 0) {
     const labels = conflicts
@@ -159,14 +236,8 @@ async function syncBookingForJob(
     );
   }
 
-  await tx
-    .delete(equipmentBookings)
-    .where(
-      and(
-        eq(equipmentBookings.equipmentAssetId, assetId),
-        eq(equipmentBookings.jobId, jobId),
-      ),
-    );
+  // One asset sits on one job at a time: replace whatever it was booked for.
+  await clearBookingsForAsset(assetId, tx);
 
   await tx.insert(equipmentBookings).values({
     studioId,
@@ -257,35 +328,42 @@ export async function createEquipment(studioId: number, input: EquipmentInput) {
   }
 
   const status = input.status ?? "IN_STUDIO";
-  if (status === "IN_REPAIR" || status === "RETIRED") {
-    if (input.jobId) {
-      throw new EquipmentServiceError(
-        "Repairing or retired kit cannot be assigned to a job.",
-        409,
-      );
-    }
-  }
+  const links = resolveAssignment(status, input, {
+    jobId: null,
+    crewContactId: null,
+  });
 
-  if (input.jobId) await assertJobInStudio(studioId, input.jobId);
-  if (input.crewContactId) {
-    await assertCrewContactInStudio(studioId, input.crewContactId);
+  if (links.jobId != null) await assertAssignableJob(studioId, links.jobId);
+  if (links.crewContactId != null) {
+    await assertAssignableCrewContact(studioId, links.crewContactId);
   }
 
   const assetId = await db.transaction(async (tx) => {
-    const result = await tx.insert(equipmentAssets).values({
+    const values = {
       studioId,
       name,
       category: emptyToNull(input.category),
       serial: emptyToNull(input.serial),
       status,
       notes: emptyToNull(input.notes),
-      jobId: input.jobId ?? null,
-      crewContactId: input.crewContactId ?? null,
-    });
+      jobId: links.jobId,
+      crewContactId: links.crewContactId,
+    };
+    const result = await tx.insert(equipmentAssets).values(values);
     const id = result[0].insertId;
-    if (status === "ON_JOB" && input.jobId) {
-      await syncBookingForJob(studioId, id, input.jobId, tx);
+    if (links.jobId != null) {
+      await syncBookingForJob(studioId, id, links.jobId, tx);
     }
+    await recordAudit(tx, {
+      studioId,
+      action: "equipment.created",
+      module: "equipment",
+      entityType: "equipment",
+      entityId: id,
+      entityLabel: name,
+      summary: `Added equipment ${name}`,
+      changes: diffChanges(null, values, EQUIPMENT_AUDIT_FIELDS),
+    });
     return id;
   });
 
@@ -306,23 +384,26 @@ export async function updateEquipment(
     throw new EquipmentServiceError("Equipment asset not found.", 404);
   }
 
-  if (input.jobId) await assertJobInStudio(studioId, input.jobId);
-  if (input.crewContactId) {
-    await assertCrewContactInStudio(studioId, input.crewContactId);
+  if (Object.values(input).every((value) => value === undefined)) {
+    throw new EquipmentServiceError(
+      "At least one field is required to update.",
+      400,
+    );
   }
 
   const nextStatus = input.status ?? existing.status;
-  const nextJobId =
-    input.jobId !== undefined ? input.jobId : existing.jobId;
+  const links = resolveAssignment(nextStatus, input, existing);
 
+  // Only a link that changes is re-checked, so kit already on a job that was
+  // later cancelled can still be renamed or moved off it.
+  if (links.jobId != null && links.jobId !== existing.jobId) {
+    await assertAssignableJob(studioId, links.jobId);
+  }
   if (
-    (nextStatus === "IN_REPAIR" || nextStatus === "RETIRED") &&
-    nextJobId != null
+    links.crewContactId != null &&
+    links.crewContactId !== existing.crewContactId
   ) {
-    throw new EquipmentServiceError(
-      "Repairing or retired kit cannot stay assigned to a job.",
-      409,
-    );
+    await assertAssignableCrewContact(studioId, links.crewContactId);
   }
 
   const updates: Partial<typeof equipmentAssets.$inferInsert> = {};
@@ -337,16 +418,9 @@ export async function updateEquipment(
   if (input.serial !== undefined) updates.serial = emptyToNull(input.serial);
   if (input.status !== undefined) updates.status = input.status;
   if (input.notes !== undefined) updates.notes = emptyToNull(input.notes);
-  if (input.jobId !== undefined) updates.jobId = input.jobId ?? null;
-  if (input.crewContactId !== undefined)
-    updates.crewContactId = input.crewContactId ?? null;
-
-  if (Object.keys(updates).length === 0) {
-    throw new EquipmentServiceError(
-      "At least one field is required to update.",
-      400,
-    );
-  }
+  // Always written, so a status change also drops the link it no longer allows.
+  updates.jobId = links.jobId;
+  updates.crewContactId = links.crewContactId;
 
   await db.transaction(async (tx) => {
     await tx
@@ -356,13 +430,31 @@ export async function updateEquipment(
         and(eq(equipmentAssets.id, id), eq(equipmentAssets.studioId, studioId)),
       );
 
-    if (nextStatus === "ON_JOB" && nextJobId != null) {
-      await syncBookingForJob(studioId, id, nextJobId, tx);
-    } else if (
-      nextStatus !== "ON_JOB" ||
-      nextJobId == null
-    ) {
+    if (links.jobId != null) {
+      await syncBookingForJob(studioId, id, links.jobId, tx, existing.jobId);
+    } else {
       await clearBookingsForAsset(id, tx);
+    }
+
+    const changes = diffChanges(
+      existing,
+      { ...existing, ...updates },
+      EQUIPMENT_AUDIT_FIELDS,
+    );
+    if (changes) {
+      const label = updates.name ?? existing.name;
+      await recordAudit(tx, {
+        studioId,
+        action: "equipment.updated",
+        module: "equipment",
+        entityType: "equipment",
+        entityId: id,
+        entityLabel: label,
+        summary: changes.status
+          ? `Moved ${label} from ${String(changes.status.from)} to ${String(changes.status.to)}`
+          : `Updated equipment ${label}`,
+        changes,
+      });
     }
   });
 
@@ -386,6 +478,16 @@ export async function deleteEquipment(studioId: number, id: number) {
       .where(
         and(eq(equipmentAssets.id, id), eq(equipmentAssets.studioId, studioId)),
       );
+    await recordAudit(tx, {
+      studioId,
+      action: "equipment.deleted",
+      module: "equipment",
+      entityType: "equipment",
+      entityId: id,
+      entityLabel: existing.name,
+      summary: `Deleted equipment ${existing.name}`,
+      changes: diffChanges(existing, null, EQUIPMENT_AUDIT_FIELDS),
+    });
   });
 
   return { id, deleted: true as const };
@@ -399,5 +501,5 @@ export async function listEquipmentConflicts(
   endsAt: Date,
   excludeJobId?: number | null,
 ) {
-  return findConflicts(studioId, assetId, startsAt, endsAt, excludeJobId);
+  return findConflicts(studioId, assetId, startsAt, endsAt, [excludeJobId]);
 }

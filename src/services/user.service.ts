@@ -4,6 +4,9 @@ import { users } from "../db/schema/users.js";
 import { userRoles } from "../db/schema/user_roles.js";
 import { roles } from "../db/schema/roles.js";
 import { hashPassword } from "../auth/password.js";
+import { revokeOtherUserSessions } from "../auth/session.service.js";
+
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
 
 export class UserServiceError extends Error {
   constructor(
@@ -213,6 +216,17 @@ export async function createUser(input: CreateUserInput): Promise<ListedUser> {
       );
     }
 
+    await recordAudit(tx, {
+      studioId: null,
+      action: "user.created",
+      module: "users",
+      entityType: "user",
+      entityId: insertId,
+      entityLabel: `${name} <${email}>`,
+      summary: `Created user ${name}`,
+      metadata: { email, roleIds },
+    });
+
     return insertId;
   });
 
@@ -274,6 +288,7 @@ async function getListedUserById(userId: number): Promise<ListedUser | null> {
 export async function updateUser(
   userId: number,
   input: UpdateUserInput,
+  actorUserId?: number,
 ): Promise<ListedUser> {
   if (
     input.name === undefined &&
@@ -335,6 +350,26 @@ export async function updateUser(
       throw new UserServiceError("Status must be ACTIVE or INACTIVE.", 400);
     }
 
+    if (input.status === "INACTIVE" && existingUser.status === "ACTIVE") {
+      if (actorUserId === userId) {
+        throw new UserServiceError("You cannot deactivate your own account.", 403);
+      }
+      if (existingUser.roles.includes("SYSTEM_ADMIN")) {
+        const activeAdmins = await db
+          .select({ total: count() })
+          .from(userRoles)
+          .innerJoin(roles, eq(userRoles.roleId, roles.id))
+          .innerJoin(users, eq(userRoles.userId, users.id))
+          .where(and(eq(roles.name, "SYSTEM_ADMIN"), eq(users.status, "ACTIVE")));
+        if (Number(activeAdmins[0]?.total ?? 0) <= 1) {
+          throw new UserServiceError(
+            "This is the last active System Admin and cannot be deactivated.",
+            409,
+          );
+        }
+      }
+    }
+
     updates.status = input.status;
   }
 
@@ -387,9 +422,58 @@ export async function updateUser(
     }
   }
 
+  const roleNamesAfter =
+    nextRoleIds !== undefined && nextRoleIds.length > 0
+      ? (
+          await db
+            .select({ name: roles.name })
+            .from(roles)
+            .where(inArray(roles.id, nextRoleIds))
+        )
+          .map((r) => r.name)
+          .sort()
+      : nextRoleIds !== undefined
+        ? []
+        : [...existingUser.roles].sort();
+
   await db.transaction(async (tx) => {
     if (Object.keys(updates).length > 0) {
       await tx.update(users).set(updates).where(eq(users.id, userId));
+    }
+
+    const changes = diffChanges(
+      {
+        name: existingUser.name,
+        email: existingUser.email,
+        status: existingUser.status,
+        roles: [...existingUser.roles].sort(),
+      },
+      {
+        name: updates.name ?? existingUser.name,
+        email: updates.email ?? existingUser.email,
+        status: updates.status ?? existingUser.status,
+        roles: roleNamesAfter,
+      },
+      ["name", "email", "status", "roles"],
+    );
+    if (changes || updates.passwordHash) {
+      await recordAudit(tx, {
+        studioId: null,
+        action: "user.updated",
+        module: "users",
+        entityType: "user",
+        entityId: userId,
+        entityLabel: `${existingUser.name} <${existingUser.email}>`,
+        summary: `Updated user ${existingUser.name}${updates.passwordHash ? " (password reset)" : ""}`,
+        changes,
+        metadata: { passwordReset: Boolean(updates.passwordHash) },
+      });
+    }
+
+    // Deactivating an account or resetting its password ends every session
+    // it has (sign-in tokens die with their session row).
+    if (updates.status === "INACTIVE" || updates.passwordHash) {
+      await revokeOtherUserSessions(userId, undefined, tx);
     }
 
     if (nextRoleIds !== undefined) {
@@ -420,6 +504,8 @@ export async function deleteUser(userId: number): Promise<void> {
     const targetUsers = await tx
       .select({
         id: users.id,
+        name: users.name,
+        email: users.email,
       })
       .from(users)
       .where(eq(users.id, userId))
@@ -446,6 +532,17 @@ export async function deleteUser(userId: number): Promise<void> {
         403,
       );
     }
+
+    const target = targetUsers[0];
+    await recordAudit(tx, {
+      studioId: null,
+      action: "user.deleted",
+      module: "users",
+      entityType: "user",
+      entityId: userId,
+      entityLabel: `${target.name} <${target.email}>`,
+      summary: `Deleted user ${target.name}`,
+    });
 
     await tx.delete(userRoles).where(eq(userRoles.userId, userId));
     await tx.delete(users).where(eq(users.id, userId));

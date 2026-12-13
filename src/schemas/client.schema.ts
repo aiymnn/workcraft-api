@@ -1,8 +1,9 @@
 import * as z from "zod";
+import { optionalPhoneSchema } from "./phone.schema.js";
 
 export const createClientSchema = z.object({
   name: z.string().trim().min(1).max(200),
-  phone: z.string().trim().max(32).optional().nullable(),
+  phone: optionalPhoneSchema,
   email: z
     .union([z.string().trim().email().max(255), z.literal("")])
     .optional()

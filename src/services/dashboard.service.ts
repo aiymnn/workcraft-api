@@ -2,17 +2,21 @@ import {
   and,
   asc,
   count,
+  countDistinct,
   eq,
   gte,
   inArray,
   isNull,
   lte,
+  ne,
+  notInArray,
 } from "drizzle-orm";
 import { db } from "../db/database.js";
 import { clients } from "../db/schema/clients.js";
 import { quotations } from "../db/schema/quotations.js";
 import { jobSessions, jobs } from "../db/schema/jobs.js";
 import { expenses, invoiceMilestones, invoices, payments } from "../db/schema/money.js";
+import { paymentNotOnVoidInvoice } from "../lib/payment-filters.js";
 import { optionItems } from "../db/schema/option_lists.js";
 import { studios } from "../db/schema/studios.js";
 
@@ -47,6 +51,10 @@ const WEEK_MS = 7 * DAY_MS;
 /** Payments and milestones this many days either side of now need a nudge. */
 const ATTENTION_WINDOW_DAYS = 7;
 const ATTENTION_LIMIT = 10;
+/** Upcoming sessions sent to the "Next sessions" list (See more pages through them). */
+const NEXT_SESSIONS_LIMIT = 50;
+/** Longest custom range the dashboard accepts (3 years). */
+const MAX_RANGE_DAYS = 3 * 366;
 
 function moneySum(rows: { amount: string }[]): string {
   const total = rows.reduce((sum, row) => sum + Number(row.amount || 0), 0);
@@ -70,6 +78,13 @@ export function resolveDashboardRange(input: DashboardRangeInput): DashboardRang
     const to = input.to ? parseBound(input.to, "to") : now;
     if (from > to) {
       throw new DashboardServiceError("`from` must be before `to`.", 400);
+    }
+    // The cashflow chart has one bar per week; keep the range sane.
+    if (to.getTime() - from.getTime() > MAX_RANGE_DAYS * DAY_MS) {
+      throw new DashboardServiceError(
+        `Pick a range of ${MAX_RANGE_DAYS / 366} years or less.`,
+        400,
+      );
     }
     return { from, to, period: null };
   }
@@ -140,12 +155,14 @@ export interface DashboardAttentionItem {
   amount: string;
 }
 
-/** Unpaid milestones (and their unpaid payment rows) due around today. */
+/**
+ * Unpaid milestones (and their unpaid payment rows) that are overdue — however
+ * long ago — or due within the next week, on live invoices only.
+ */
 async function loadAttention(
   studioId: number,
   now: Date,
 ): Promise<DashboardAttentionItem[]> {
-  const windowStart = new Date(now.getTime() - ATTENTION_WINDOW_DAYS * DAY_MS);
   const windowEnd = new Date(now.getTime() + ATTENTION_WINDOW_DAYS * DAY_MS);
 
   const rows = await db
@@ -162,11 +179,13 @@ async function loadAttention(
     })
     .from(invoiceMilestones)
     .innerJoin(invoices, eq(invoiceMilestones.invoiceId, invoices.id))
+    .innerJoin(jobs, eq(invoices.jobId, jobs.id))
     .leftJoin(payments, eq(payments.milestoneId, invoiceMilestones.id))
     .where(
       and(
         eq(invoices.studioId, studioId),
-        gte(invoiceMilestones.dueDate, windowStart),
+        notInArray(invoices.status, ["VOID", "PAID"]),
+        ne(jobs.status, "CANCELLED"),
         lte(invoiceMilestones.dueDate, windowEnd),
       ),
     )
@@ -199,9 +218,103 @@ async function loadAttention(
     .map(({ settled: _settled, ...item }) => item);
 }
 
+/**
+ * Money still to collect: invoice milestones on live (not VOID / PAID)
+ * invoices with no PAID payment. Matches the Money page "To collect".
+ */
+async function loadUnpaidMilestones(
+  studioId: number,
+): Promise<{ amount: string }[]> {
+  const rows = await db
+    .select({
+      milestoneId: invoiceMilestones.id,
+      amount: invoiceMilestones.amount,
+      invoiceStatus: invoices.status,
+      paymentStatus: payments.status,
+    })
+    .from(invoiceMilestones)
+    .innerJoin(invoices, eq(invoiceMilestones.invoiceId, invoices.id))
+    .innerJoin(jobs, eq(invoices.jobId, jobs.id))
+    .leftJoin(payments, eq(payments.milestoneId, invoiceMilestones.id))
+    .where(
+      and(eq(invoices.studioId, studioId), ne(jobs.status, "CANCELLED")),
+    );
+
+  const settled = new Set<number>();
+  const open = new Map<number, string>();
+  for (const row of rows) {
+    if (row.invoiceStatus === "VOID" || row.invoiceStatus === "PAID") continue;
+    if (row.paymentStatus === "PAID" || row.paymentStatus === "WRITTEN_OFF") {
+      settled.add(row.milestoneId);
+    }
+    open.set(row.milestoneId, row.amount);
+  }
+  return [...open.entries()]
+    .filter(([id]) => !settled.has(id))
+    .map(([, amount]) => ({ amount }));
+}
+
+/**
+ * Which dashboard sections the viewer may see. The Dashboard is open to every
+ * studio member, but its money / jobs / quotations / clients figures follow
+ * the same `*.view` permissions as those pages.
+ */
+export interface DashboardVisibility {
+  money: boolean;
+  jobs: boolean;
+  quotations: boolean;
+  clients: boolean;
+}
+
+export const FULL_DASHBOARD_VISIBILITY: DashboardVisibility = {
+  money: true,
+  jobs: true,
+  quotations: true,
+  clients: true,
+};
+
+export function dashboardVisibilityFor(permissionNames: string[]): DashboardVisibility {
+  const held = new Set(permissionNames);
+  return {
+    money: held.has("money.view"),
+    jobs: held.has("jobs.view"),
+    quotations: held.has("quotations.view"),
+    clients: held.has("clients.view"),
+  };
+}
+
 export async function getDashboardSummary(
   studioId: number,
   rangeInput: DashboardRangeInput = {},
+  visibility: DashboardVisibility = FULL_DASHBOARD_VISIBILITY,
+) {
+  const summary = await buildDashboardSummary(studioId, rangeInput);
+  const { money, jobs, quotations, clients } = visibility;
+  return {
+    range: summary.range,
+    visibility,
+    kpis: {
+      expectedIncome: money ? summary.kpis.expectedIncome : null,
+      unpaidPaymentsCount: money ? summary.kpis.unpaidPaymentsCount : null,
+      averagePerClient: money ? summary.kpis.averagePerClient : null,
+      clientsTotal: clients || money ? summary.kpis.clientsTotal : null,
+      bookedAhead: jobs ? summary.kpis.bookedAhead : null,
+      upcomingSessionsCount: jobs ? summary.kpis.upcomingSessionsCount : null,
+      cancellations: jobs ? summary.kpis.cancellations : null,
+    },
+    profit: money ? summary.profit : null,
+    cashflow: money ? summary.cashflow : null,
+    attention: money ? summary.attention : null,
+    leads: jobs ? summary.leads : null,
+    jobs: jobs ? summary.jobs : null,
+    nextSessions: jobs ? summary.nextSessions : null,
+    quotations: quotations ? summary.quotations : null,
+  };
+}
+
+async function buildDashboardSummary(
+  studioId: number,
+  rangeInput: DashboardRangeInput,
 ) {
   const now = new Date();
   const range = resolveDashboardRange(rangeInput);
@@ -213,6 +326,7 @@ export async function getDashboardSummary(
     unpaidPayments,
     upcomingSessions,
     cancelledJobs,
+    upcomingTotals,
     acceptedQuotes,
     studioRows,
     paidInRange,
@@ -234,12 +348,7 @@ export async function getDashboardSummary(
       .from(jobs)
       .where(eq(jobs.studioId, studioId))
       .groupBy(jobs.status),
-    db
-      .select({ amount: payments.amount })
-      .from(payments)
-      .where(
-        and(eq(payments.studioId, studioId), eq(payments.status, "UNPAID")),
-      ),
+    loadUnpaidMilestones(studioId),
     db
       .select({
         session: jobSessions,
@@ -260,11 +369,25 @@ export async function getDashboardSummary(
         ),
       )
       .orderBy(asc(jobSessions.startsAt))
-      .limit(8),
+      .limit(NEXT_SESSIONS_LIMIT),
     db
       .select({ total: count() })
       .from(jobs)
       .where(and(eq(jobs.studioId, studioId), eq(jobs.status, "CANCELLED"))),
+    db
+      .select({
+        sessionTotal: count(),
+        jobTotal: countDistinct(jobSessions.jobId),
+      })
+      .from(jobSessions)
+      .innerJoin(jobs, eq(jobSessions.jobId, jobs.id))
+      .where(
+        and(
+          eq(jobs.studioId, studioId),
+          eq(jobs.status, "CONFIRMED"),
+          gte(jobSessions.startsAt, now),
+        ),
+      ),
     db
       .select({ totalAmount: quotations.totalAmount })
       .from(quotations)
@@ -286,6 +409,7 @@ export async function getDashboardSummary(
         and(
           eq(payments.studioId, studioId),
           eq(payments.status, "PAID"),
+          paymentNotOnVoidInvoice,
           gte(payments.paidAt, range.from),
           lte(payments.paidAt, range.to),
         ),
@@ -311,6 +435,8 @@ export async function getDashboardSummary(
       .where(
         and(
           eq(jobs.studioId, studioId),
+          // The card promises "cancelled jobs don't count".
+          ne(jobs.status, "CANCELLED"),
           gte(jobs.createdAt, range.from),
           lte(jobs.createdAt, range.to),
         ),
@@ -340,7 +466,9 @@ export async function getDashboardSummary(
 
   const clientsTotal = Number(clientCountRows[0]?.total ?? 0);
   const expectedIncome = moneySum(unpaidPayments);
-  const bookedAhead = jobsByStatus.CONFIRMED;
+  // Confirmed jobs that still have a session ahead (not just status CONFIRMED).
+  const bookedAhead = Number(upcomingTotals[0]?.jobTotal ?? 0);
+  const upcomingSessionsCount = Number(upcomingTotals[0]?.sessionTotal ?? 0);
   const acceptedRevenue = acceptedQuotes.reduce(
     (sum, row) => sum + Number(row.totalAmount || 0),
     0,
@@ -367,6 +495,7 @@ export async function getDashboardSummary(
     kpis: {
       expectedIncome,
       bookedAhead,
+      upcomingSessionsCount,
       averagePerClient,
       cancellations: Number(cancelledJobs[0]?.total ?? 0),
       clientsTotal,

@@ -2,27 +2,45 @@ import * as z from "zod";
 
 const moneySchema = z
   .union([
-    z.number().nonnegative(),
+    // DECIMAL(12,2): at most 10 digits before the point.
+    z.number().nonnegative().max(9_999_999_999.99),
     z
       .string()
       .trim()
-      .regex(/^\d+(\.\d{1,2})?$/, "Invalid money amount"),
+      .regex(/^\d{1,10}(\.\d{1,2})?$/, "Invalid money amount"),
   ])
   .transform((value) =>
     typeof value === "number" ? value.toFixed(2) : value,
   );
 
-const milestoneSchema = z.object({
-  label: z.string().trim().min(1).max(200),
-  type: z.enum(["FIXED", "PCT_TOTAL", "PCT_REMAINING"]),
-  value: moneySchema,
-  dueN: z.number().int().min(0).max(3650).default(0),
-  dueUnit: z.enum(["DAYS", "WEEKS", "MONTHS"]).default("DAYS"),
-  dueAnchor: z
-    .enum(["TODAY", "BEFORE_SHOOT", "AFTER_SHOOT"])
-    .default("TODAY"),
-  sortOrder: z.number().int().min(0).optional(),
-});
+const milestoneSchema = z
+  .object({
+    label: z.string().trim().min(1).max(200),
+    type: z.enum(["FIXED", "PCT_TOTAL", "PCT_REMAINING"]),
+    value: moneySchema,
+    dueN: z.number().int().min(0).max(3650).default(0),
+    dueUnit: z.enum(["DAYS", "WEEKS", "MONTHS"]).default("DAYS"),
+    dueAnchor: z
+      .enum(["TODAY", "BEFORE_SHOOT", "AFTER_SHOOT"])
+      .default("TODAY"),
+    sortOrder: z.number().int().min(0).optional(),
+  })
+  .refine((m) => m.type === "FIXED" || Number(m.value) <= 100, {
+    message: "A percentage cannot be more than 100.",
+    path: ["value"],
+  });
+
+/** "% of total" milestones together cannot ask for more than the whole quote. */
+const milestonesSchema = z
+  .array(milestoneSchema)
+  .max(50)
+  .refine(
+    (list) =>
+      list
+        .filter((m) => m.type === "PCT_TOTAL")
+        .reduce((sum, m) => sum + Math.round(Number(m.value) * 100), 0) <= 100_00,
+    { message: "Percent-of-total milestones add up to more than 100%." },
+  );
 
 const checklistItemSchema = z.object({
   label: z.string().trim().min(1).max(255),
@@ -57,12 +75,12 @@ export const updatePackageSchema = createPackageSchema.partial();
 
 export const createPaymentPlanSchema = z.object({
   name: z.string().trim().min(1).max(200),
-  milestones: z.array(milestoneSchema).max(50).optional(),
+  milestones: milestonesSchema.optional(),
 });
 
 export const updatePaymentPlanSchema = z.object({
   name: z.string().trim().min(1).max(200).optional(),
-  milestones: z.array(milestoneSchema).max(50).optional(),
+  milestones: milestonesSchema.optional(),
 });
 
 export const createContractSchema = z.object({

@@ -37,6 +37,7 @@ import {
   listInvoicesController,
   listOtherIncomeController,
   listPaymentsController,
+  listReceivablesController,
   markCrewPayoutPaidController,
   sendInvoiceEmailController,
   shareInvoiceMessageController,
@@ -54,6 +55,12 @@ router.get(
   "/tax-export",
   requirePermission("money.view"),
   getTaxExportController,
+);
+
+router.get(
+  "/receivables",
+  requirePermission("money.view"),
+  listReceivablesController,
 );
 
 router.get(

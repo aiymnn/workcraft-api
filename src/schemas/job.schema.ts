@@ -5,6 +5,18 @@ const optionalDateTime = z
   .optional()
   .nullable();
 
+/** Optional delivery link: empty is fine; otherwise a full http(s) URL. */
+const optionalLinkSchema = z
+  .string()
+  .trim()
+  .max(512)
+  .refine(
+    (value) => value === "" || /^https?:\/\/[^\s/$.?#][^\s]*$/i.test(value),
+    "Enter a full link starting with https://",
+  )
+  .optional()
+  .nullable();
+
 const requiredDateTime = z.union([
   z.string().datetime({ offset: true }),
   z.string().min(1),
@@ -46,13 +58,35 @@ export const sessionCrewSchema = z
     { message: "Crew row needs a studio member or crew contact." },
   );
 
+/** One session's crew: the same person can only be booked once. */
+const sessionCrewListSchema = z
+  .array(sessionCrewSchema)
+  .max(50)
+  .superRefine((rows, ctx) => {
+    const seen = new Set<string>();
+    rows.forEach((row, index) => {
+      const key =
+        row.studioMemberId != null
+          ? `member:${row.studioMemberId}`
+          : `contact:${row.crewContactId}`;
+      if (seen.has(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: [index],
+          message: "This person is already on this session's crew.",
+        });
+      }
+      seen.add(key);
+    });
+  });
+
 export const jobSessionSchema = z.object({
   ceremonyTypeItemId: z.number().int().positive().optional().nullable(),
   label: z.string().trim().max(200).optional().nullable(),
   startsAt: requiredDateTime,
   endsAt: optionalDateTime,
   venue: z.string().trim().max(255).optional().nullable(),
-  crew: z.array(sessionCrewSchema).max(50).optional(),
+  crew: sessionCrewListSchema.optional(),
 });
 
 export const checklistItemSchema = z.object({
@@ -66,7 +100,7 @@ export const deliverableSchema = z.object({
   title: z.string().trim().min(1).max(255),
   status: z.enum(deliverableStatuses).optional(),
   clientVisible: z.boolean().optional(),
-  url: z.string().trim().max(512).optional().nullable(),
+  url: optionalLinkSchema,
   sortOrder: z.number().int().min(0).optional(),
 });
 
@@ -115,13 +149,13 @@ export const patchDeliverableSchema = z.object({
   title: z.string().trim().min(1).max(255).optional(),
   status: z.enum(deliverableStatuses).optional(),
   clientVisible: z.boolean().optional(),
-  url: z.string().trim().max(512).optional().nullable(),
+  url: optionalLinkSchema,
   sortOrder: z.number().int().min(0).optional(),
 });
 
 /** Replace crew on one session (optionally copy to every session on the job). */
 export const replaceSessionCrewSchema = z.object({
-  crew: z.array(sessionCrewSchema).max(50),
+  crew: sessionCrewListSchema,
   applyToAll: z.boolean().optional().default(false),
 });
 

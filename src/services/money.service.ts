@@ -8,6 +8,7 @@ import {
   inArray,
   isNull,
   lt,
+  ne,
   sql,
   type SQL,
 } from "drizzle-orm";
@@ -27,6 +28,43 @@ import {
   ownerDrawings,
   payments,
 } from "../db/schema/money.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+import { paymentNotOnVoidInvoice } from "../lib/payment-filters.js";
+
+const PAYMENT_FIELDS = [
+  "jobId",
+  "milestoneId",
+  "amount",
+  "status",
+  "paidAt",
+  "payMethodItemId",
+  "bankItemId",
+  "notes",
+] as const;
+
+const EXPENSE_FIELDS = [
+  "jobId",
+  "amount",
+  "categoryItemId",
+  "taxBucket",
+  "spentAt",
+  "receiptUrl",
+  "notes",
+] as const;
+
+function milestoneSummary(
+  milestones: { label: string; amount: string; dueDate?: Date | string | null }[],
+) {
+  return milestones.map((m) => {
+    const due =
+      m.dueDate instanceof Date
+        ? m.dueDate.toISOString().slice(0, 10)
+        : m.dueDate
+          ? String(m.dueDate).slice(0, 10)
+          : null;
+    return `${m.label.trim()}: ${m.amount}${due ? ` due ${due}` : ""}`;
+  });
+}
 
 export class MoneyServiceError extends Error {
   constructor(
@@ -41,6 +79,7 @@ export class MoneyServiceError extends Error {
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export type MilestoneInput = {
+  id?: number;
   label: string;
   amount: string;
   dueDate?: string | null;
@@ -77,6 +116,112 @@ async function assertJobInStudio(studioId: number, jobId: number) {
     .limit(1);
   if (!rows[0]) {
     throw new MoneyServiceError("Job not found in this studio.", 400);
+  }
+}
+
+/**
+ * Every payment belongs to an invoice milestone. Returns the job that milestone's invoice
+ * belongs to; rejects unknown milestones and milestones on VOID invoices.
+ */
+async function resolvePaymentMilestone(studioId: number, milestoneId: number) {
+  const rows = await db
+    .select({ jobId: invoices.jobId, invoiceStatus: invoices.status })
+    .from(invoiceMilestones)
+    .innerJoin(invoices, eq(invoiceMilestones.invoiceId, invoices.id))
+    .where(
+      and(eq(invoiceMilestones.id, milestoneId), eq(invoices.studioId, studioId)),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) {
+    throw new MoneyServiceError("Milestone not found in this studio.", 400);
+  }
+  if (row.invoiceStatus === "VOID") {
+    throw new MoneyServiceError(
+      "This milestone belongs to a void invoice. Record the payment on a live invoice.",
+      400,
+    );
+  }
+  return { jobId: row.jobId };
+}
+
+/**
+ * Option items (pay method, bank, expense / income category) come from the
+ * request: they must belong to one of this studio's option lists.
+ */
+async function assertOptionItemsInStudio(
+  studioId: number,
+  ids: (number | null | undefined)[],
+) {
+  const wanted = [...new Set(ids.filter((id): id is number => id != null))];
+  if (wanted.length === 0) return;
+  const rows = await db
+    .select({ id: optionItems.id })
+    .from(optionItems)
+    .innerJoin(optionLists, eq(optionItems.listId, optionLists.id))
+    .where(and(inArray(optionItems.id, wanted), eq(optionLists.studioId, studioId)));
+  if (rows.length !== wanted.length) {
+    throw new MoneyServiceError("Option not found in this studio.", 400);
+  }
+}
+
+/** Money received can't be dated after today (one day of slack for time zones). */
+function assertNotFutureDay(date: Date, message: string) {
+  const latest = Date.now() + 24 * 60 * 60 * 1000;
+  if (date.getTime() > latest) {
+    throw new MoneyServiceError(message, 400);
+  }
+}
+
+/**
+ * A PAID payment needs a paid date (income totals, periods and the tax export
+ * all filter on it; a null date silently drops the money). Defaults to now and
+ * can't be in the future.
+ */
+function paidAtFor(status: string, paidAt: Date | null): Date | null {
+  if (status !== "PAID") return paidAt;
+  const date = paidAt ?? new Date();
+  assertNotFutureDay(date, "A payment can't be marked paid in the future.");
+  return date;
+}
+
+/**
+ * A paid payment may not push its milestone past the milestone amount.
+ * Money and job totals disagree otherwise (the job caps at the milestone, the
+ * ledger counts the full payment).
+ */
+async function assertPaymentFitsMilestone(
+  tx: Tx,
+  milestoneId: number,
+  amount: string,
+  excludePaymentId?: number,
+) {
+  // Row lock: two quick "record payment" clicks can't both fit the same balance.
+  const [milestone] = await tx
+    .select({ amount: invoiceMilestones.amount, label: invoiceMilestones.label })
+    .from(invoiceMilestones)
+    .where(eq(invoiceMilestones.id, milestoneId))
+    .limit(1)
+    .for("update");
+  if (!milestone) return;
+
+  const conditions: SQL[] = [
+    eq(payments.milestoneId, milestoneId),
+    eq(payments.status, "PAID"),
+  ];
+  if (excludePaymentId != null) conditions.push(ne(payments.id, excludePaymentId));
+  const [paid] = await tx
+    .select({ total: sql<string>`COALESCE(SUM(${payments.amount}), 0)` })
+    .from(payments)
+    .where(and(...conditions));
+
+  const remaining = Number(milestone.amount) - Number(paid?.total ?? 0);
+  if (Number(amount) > remaining + 0.005) {
+    const left = Math.max(0, remaining).toFixed(2);
+    throw new MoneyServiceError(
+      `This payment is more than what is left on "${milestone.label}" (RM ${left}). Record the extra on another milestone or raise a new invoice.`,
+      400,
+    );
   }
 }
 
@@ -123,14 +268,12 @@ async function loadMilestones(invoiceIds: number[]) {
   return map;
 }
 
-async function replaceMilestones(
+/** Milestones for a brand-new invoice (ids in the input are ignored). */
+async function insertMilestones(
   invoiceId: number,
   milestones: MilestoneInput[],
   tx: Tx,
 ) {
-  await tx
-    .delete(invoiceMilestones)
-    .where(eq(invoiceMilestones.invoiceId, invoiceId));
   if (milestones.length === 0) return;
   await tx.insert(invoiceMilestones).values(
     milestones.map((m, index) => ({
@@ -141,6 +284,127 @@ async function replaceMilestones(
       sortOrder: m.sortOrder ?? index,
     })),
   );
+}
+
+/**
+ * Edit an invoice's milestones without losing payments: rows with an `id` are
+ * updated in place (so their payments stay attached), rows without one are
+ * added, and existing rows left out are removed — unless money is recorded on
+ * them. A milestone can't drop below what has already been paid on it.
+ */
+async function syncMilestones(
+  invoiceId: number,
+  milestones: MilestoneInput[],
+  tx: Tx,
+) {
+  const existing = await tx
+    .select({
+      id: invoiceMilestones.id,
+      label: invoiceMilestones.label,
+    })
+    .from(invoiceMilestones)
+    .where(eq(invoiceMilestones.invoiceId, invoiceId))
+    .for("update");
+  const existingIds = new Set(existing.map((m) => m.id));
+
+  const keptIds = new Set<number>();
+  for (const m of milestones) {
+    if (m.id == null) continue;
+    if (!existingIds.has(m.id)) {
+      throw new MoneyServiceError("A milestone does not belong to this invoice.", 400);
+    }
+    if (keptIds.has(m.id)) {
+      throw new MoneyServiceError("The same milestone is listed twice.", 400);
+    }
+    keptIds.add(m.id);
+  }
+
+  const paymentRows =
+    existing.length === 0
+      ? []
+      : await tx
+          .select({
+            milestoneId: payments.milestoneId,
+            status: payments.status,
+            amount: payments.amount,
+          })
+          .from(payments)
+          .where(
+            inArray(
+              payments.milestoneId,
+              existing.map((m) => m.id),
+            ),
+          );
+  const paidByMilestone = new Map<number, number>();
+  const withPayments = new Set<number>();
+  for (const row of paymentRows) {
+    if (row.milestoneId == null) continue;
+    withPayments.add(row.milestoneId);
+    if (row.status === "PAID") {
+      paidByMilestone.set(
+        row.milestoneId,
+        (paidByMilestone.get(row.milestoneId) ?? 0) + Number(row.amount),
+      );
+    }
+  }
+
+  const removed = existing.filter((m) => !keptIds.has(m.id));
+  const blocked = removed.find((m) => withPayments.has(m.id));
+  if (blocked) {
+    throw new MoneyServiceError(
+      `"${blocked.label}" has payments recorded, so it can't be removed. Delete or move those payments first.`,
+      409,
+    );
+  }
+
+  for (const [index, m] of milestones.entries()) {
+    if (m.id == null) continue;
+    const paid = paidByMilestone.get(m.id) ?? 0;
+    if (Number(m.amount) + 0.005 < paid) {
+      throw new MoneyServiceError(
+        `"${m.label.trim()}" can't be less than the RM ${paid.toFixed(2)} already paid on it.`,
+        400,
+      );
+    }
+    await tx
+      .update(invoiceMilestones)
+      .set({
+        label: m.label.trim(),
+        amount: m.amount,
+        dueDate: parseDate(m.dueDate),
+        sortOrder: m.sortOrder ?? index,
+      })
+      .where(
+        and(eq(invoiceMilestones.id, m.id), eq(invoiceMilestones.invoiceId, invoiceId)),
+      );
+  }
+
+  if (removed.length > 0) {
+    await tx.delete(invoiceMilestones).where(
+      and(
+        eq(invoiceMilestones.invoiceId, invoiceId),
+        inArray(
+          invoiceMilestones.id,
+          removed.map((m) => m.id),
+        ),
+      ),
+    );
+  }
+
+  const added = milestones
+    .map((m, index) => ({ m, index }))
+    .filter(({ m }) => m.id == null);
+  if (added.length > 0) {
+    await tx.insert(invoiceMilestones).values(
+      added.map(({ m, index }) => ({
+        invoiceId,
+        label: m.label.trim(),
+        amount: m.amount,
+        dueDate: parseDate(m.dueDate),
+        sortOrder: m.sortOrder ?? index,
+      })),
+    );
+  }
 }
 
 /* ── Invoices ─────────────────────────────────────────────── */
@@ -224,7 +488,22 @@ export async function createInvoiceInTx(
     templateId: input.templateId ?? allocated.templateId,
   });
   const id = result[0].insertId;
-  await replaceMilestones(id, input.milestones ?? [], tx);
+  await insertMilestones(id, input.milestones ?? [], tx);
+  await recordAudit(tx, {
+    studioId,
+    action: "invoice.created",
+    module: "money",
+    entityType: "invoice",
+    entityId: id,
+    entityLabel: allocated.number,
+    summary: `Created invoice ${allocated.number}${input.quotationId ? " from a quotation" : ""}`,
+    metadata: {
+      jobId: input.jobId,
+      quotationId: input.quotationId ?? null,
+      status: input.status ?? "DRAFT",
+      milestones: milestoneSummary(input.milestones ?? []),
+    },
+  });
   return id;
 }
 
@@ -290,7 +569,40 @@ export async function updateInvoice(
         .where(and(eq(invoices.id, id), eq(invoices.studioId, studioId)));
     }
     if (input.milestones !== undefined) {
-      await replaceMilestones(id, input.milestones, tx);
+      await syncMilestones(id, input.milestones, tx);
+    }
+
+    const changes = diffChanges(
+      {
+        status: existing.status,
+        notes: existing.notes,
+        templateId: existing.templateId,
+        milestones: milestoneSummary(existing.milestones),
+      },
+      {
+        status: updates.status ?? existing.status,
+        notes: updates.notes !== undefined ? updates.notes : existing.notes,
+        templateId: updates.templateId ?? existing.templateId,
+        milestones:
+          input.milestones !== undefined
+            ? milestoneSummary(input.milestones)
+            : milestoneSummary(existing.milestones),
+      },
+      ["status", "notes", "templateId", "milestones"],
+    );
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "invoice.updated",
+        module: "money",
+        entityType: "invoice",
+        entityId: id,
+        entityLabel: existing.number,
+        summary: changes.status
+          ? `Changed invoice ${existing.number} status to ${String(changes.status.to)}`
+          : `Updated invoice ${existing.number}`,
+        changes,
+      });
     }
   });
 
@@ -302,10 +614,140 @@ export async function updateInvoice(
 export async function deleteInvoice(studioId: number, id: number) {
   const existing = await getInvoice(studioId, id);
   if (!existing) throw new MoneyServiceError("Invoice not found.", 404);
-  await db
-    .delete(invoices)
-    .where(and(eq(invoices.id, id), eq(invoices.studioId, studioId)));
+  const milestoneIds = existing.milestones.map((m) => m.id);
+  await db.transaction(async (tx) => {
+    // Payments point at milestones with ON DELETE SET NULL: deleting an invoice
+    // would leave them as orphan "legacy" rows that still count as income.
+    const linked =
+      milestoneIds.length === 0
+        ? []
+        : await tx
+            .select({ id: payments.id, status: payments.status })
+            .from(payments)
+            .where(
+              and(
+                eq(payments.studioId, studioId),
+                inArray(payments.milestoneId, milestoneIds),
+              ),
+            )
+            .for("update");
+    if (linked.some((p) => p.status !== "UNPAID")) {
+      throw new MoneyServiceError(
+        "This invoice has paid or written-off payments. Void it instead so the money history stays intact.",
+        409,
+      );
+    }
+    if (linked.length > 0) {
+      await tx.delete(payments).where(
+        and(
+          eq(payments.studioId, studioId),
+          inArray(
+            payments.id,
+            linked.map((p) => p.id),
+          ),
+        ),
+      );
+    }
+    await tx
+      .delete(invoices)
+      .where(and(eq(invoices.id, id), eq(invoices.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "invoice.deleted",
+      module: "money",
+      entityType: "invoice",
+      entityId: id,
+      entityLabel: existing.number,
+      summary: `Deleted invoice ${existing.number}`,
+      metadata: {
+        status: existing.status,
+        jobId: existing.jobId,
+        milestones: milestoneSummary(existing.milestones),
+        unpaidPaymentsRemoved: linked.length,
+      },
+    });
+  });
   return { id, deleted: true as const };
+}
+
+/**
+ * Money still to collect (Money page "To collect" / "Who still owes you"):
+ * milestones on live invoices (not VOID / PAID) of jobs that aren't CANCELLED —
+ * the same rule as the dashboard. A written-off milestone is settled; a partly
+ * paid one still owes the rest.
+ */
+export async function listReceivables(studioId: number) {
+  const rows = await db
+    .select({
+      milestoneId: invoiceMilestones.id,
+      label: invoiceMilestones.label,
+      amount: invoiceMilestones.amount,
+      dueDate: invoiceMilestones.dueDate,
+      invoiceId: invoices.id,
+      invoiceNumber: invoices.number,
+      invoiceCreatedAt: invoices.createdAt,
+      jobId: invoices.jobId,
+      jobNumber: jobs.number,
+      clientName: clients.name,
+      paymentStatus: payments.status,
+      paymentAmount: payments.amount,
+    })
+    .from(invoiceMilestones)
+    .innerJoin(invoices, eq(invoiceMilestones.invoiceId, invoices.id))
+    .innerJoin(jobs, eq(invoices.jobId, jobs.id))
+    .leftJoin(clients, eq(jobs.clientId, clients.id))
+    .leftJoin(payments, eq(payments.milestoneId, invoiceMilestones.id))
+    .where(
+      and(
+        eq(invoices.studioId, studioId),
+        eq(jobs.studioId, studioId),
+        inArray(invoices.status, ["DRAFT", "SENT"]),
+        ne(jobs.status, "CANCELLED"),
+      ),
+    );
+
+  type Row = (typeof rows)[number];
+  const byMilestone = new Map<
+    number,
+    { row: Row; paid: number; writtenOff: boolean }
+  >();
+  for (const row of rows) {
+    const entry = byMilestone.get(row.milestoneId) ?? {
+      row,
+      paid: 0,
+      writtenOff: false,
+    };
+    if (row.paymentStatus === "PAID") entry.paid += Number(row.paymentAmount ?? 0);
+    if (row.paymentStatus === "WRITTEN_OFF") entry.writtenOff = true;
+    byMilestone.set(row.milestoneId, entry);
+  }
+
+  const items = [...byMilestone.values()]
+    .map(({ row, paid, writtenOff }) => {
+      const remaining = writtenOff ? 0 : Number(row.amount) - paid;
+      return {
+        milestoneId: row.milestoneId,
+        invoiceId: row.invoiceId,
+        invoiceNumber: row.invoiceNumber,
+        jobId: row.jobId,
+        jobNumber: row.jobNumber,
+        clientName: row.clientName,
+        label: row.label,
+        dueDate: row.dueDate ?? row.invoiceCreatedAt,
+        amount: row.amount,
+        paid: paid.toFixed(2),
+        remaining: Math.max(0, remaining).toFixed(2),
+      };
+    })
+    .filter((item) => Number(item.remaining) > 0.005)
+    .sort(
+      (a, b) =>
+        new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime() ||
+        a.milestoneId - b.milestoneId,
+    );
+
+  const total = items.reduce((sum, item) => sum + Number(item.remaining), 0);
+  return { items, total: total.toFixed(2), count: items.length };
 }
 
 /* ── Payments ─────────────────────────────────────────────── */
@@ -319,7 +761,10 @@ export async function listPayments(params: {
 }) {
   const page = Math.max(1, params.page);
   const pageSize = Math.min(100, Math.max(1, params.pageSize));
-  const conditions: SQL[] = [eq(payments.studioId, params.studioId)];
+  const conditions: SQL[] = [
+    eq(payments.studioId, params.studioId),
+    paymentNotOnVoidInvoice,
+  ];
   if (params.status) conditions.push(eq(payments.status, params.status));
   if (params.jobId) conditions.push(eq(payments.jobId, params.jobId));
   const where = and(...conditions);
@@ -371,21 +816,57 @@ export async function createPayment(
     notes?: string | null;
   },
 ) {
-  if (input.jobId != null) await assertJobInStudio(studioId, input.jobId);
+  if (input.milestoneId == null) {
+    throw new MoneyServiceError(
+      "A payment must be recorded against an invoice milestone.",
+      400,
+    );
+  }
+  const milestone = await resolvePaymentMilestone(studioId, input.milestoneId);
+  if (input.jobId != null && input.jobId !== milestone.jobId) {
+    throw new MoneyServiceError(
+      "That milestone belongs to a different job.",
+      400,
+    );
+  }
 
-  const result = await db.insert(payments).values({
+  await assertOptionItemsInStudio(studioId, [input.payMethodItemId, input.bankItemId]);
+
+  const status = input.status ?? ("UNPAID" as const);
+  const paidAt = paidAtFor(status, parseDate(input.paidAt));
+  const milestoneId = input.milestoneId;
+
+  const values = {
     studioId,
-    jobId: input.jobId ?? null,
-    milestoneId: input.milestoneId ?? null,
+    jobId: milestone.jobId,
+    milestoneId,
     amount: input.amount,
-    status: input.status ?? "UNPAID",
-    paidAt: parseDate(input.paidAt),
+    status,
+    paidAt,
     payMethodItemId: input.payMethodItemId ?? null,
     bankItemId: input.bankItemId ?? null,
     notes: emptyToNull(input.notes),
+  };
+  const paymentId = await db.transaction(async (tx) => {
+    if (status === "PAID") {
+      await assertPaymentFitsMilestone(tx, milestoneId, input.amount);
+    }
+    const result = await tx.insert(payments).values(values);
+    const newId = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "payment.created",
+      module: "money",
+      entityType: "payment",
+      entityId: newId,
+      entityLabel: `Payment ${values.amount}`,
+      summary: `Recorded payment of ${values.amount} (${values.status})`,
+      changes: diffChanges(null, values, PAYMENT_FIELDS),
+    });
+    return newId;
   });
 
-  const created = await getPayment(studioId, result[0].insertId);
+  const created = await getPayment(studioId, paymentId);
   if (!created) throw new MoneyServiceError("Failed to create payment.", 500);
   return created;
 }
@@ -406,11 +887,31 @@ export async function updatePayment(
 ) {
   const existing = await getPayment(studioId, id);
   if (!existing) throw new MoneyServiceError("Payment not found.", 404);
-  if (input.jobId != null) await assertJobInStudio(studioId, input.jobId);
+  if (input.milestoneId === null) {
+    throw new MoneyServiceError(
+      "A payment must stay linked to an invoice milestone.",
+      400,
+    );
+  }
 
   const updates: Partial<typeof payments.$inferInsert> = {};
-  if (input.jobId !== undefined) updates.jobId = input.jobId;
-  if (input.milestoneId !== undefined) updates.milestoneId = input.milestoneId;
+  if (input.milestoneId !== undefined) {
+    const milestone = await resolvePaymentMilestone(studioId, input.milestoneId);
+    if (input.jobId != null && input.jobId !== milestone.jobId) {
+      throw new MoneyServiceError(
+        "That milestone belongs to a different job.",
+        400,
+      );
+    }
+    updates.milestoneId = input.milestoneId;
+    updates.jobId = milestone.jobId;
+  } else if (input.jobId !== undefined && input.jobId !== existing.jobId) {
+    throw new MoneyServiceError(
+      "A payment's job follows its milestone. Change the milestone to move it.",
+      400,
+    );
+  }
+  await assertOptionItemsInStudio(studioId, [input.payMethodItemId, input.bankItemId]);
   if (input.amount !== undefined) updates.amount = input.amount;
   if (input.status !== undefined) updates.status = input.status;
   if (input.paidAt !== undefined) updates.paidAt = parseDate(input.paidAt);
@@ -423,10 +924,41 @@ export async function updatePayment(
     throw new MoneyServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(payments)
-    .set(updates)
-    .where(and(eq(payments.id, id), eq(payments.studioId, studioId)));
+  const nextStatus = updates.status ?? existing.status;
+  const nextMilestoneId = updates.milestoneId ?? existing.milestoneId;
+  const nextPaidAt = updates.paidAt !== undefined ? updates.paidAt : existing.paidAt;
+  const fixedPaidAt = paidAtFor(nextStatus, nextPaidAt ?? null);
+  if (fixedPaidAt !== nextPaidAt) updates.paidAt = fixedPaidAt;
+
+  await db.transaction(async (tx) => {
+    if (nextStatus === "PAID" && nextMilestoneId != null) {
+      await assertPaymentFitsMilestone(
+        tx,
+        nextMilestoneId,
+        String(updates.amount ?? existing.amount),
+        id,
+      );
+    }
+    await tx
+      .update(payments)
+      .set(updates)
+      .where(and(eq(payments.id, id), eq(payments.studioId, studioId)));
+    const changes = diffChanges(existing, { ...existing, ...updates }, PAYMENT_FIELDS);
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "payment.updated",
+        module: "money",
+        entityType: "payment",
+        entityId: id,
+        entityLabel: `Payment ${existing.amount}`,
+        summary: changes.status
+          ? `Marked payment of ${existing.amount} as ${String(changes.status.to)}`
+          : `Updated payment of ${existing.amount}`,
+        changes,
+      });
+    }
+  });
 
   const updated = await getPayment(studioId, id);
   if (!updated) throw new MoneyServiceError("Payment not found.", 404);
@@ -436,9 +968,21 @@ export async function updatePayment(
 export async function deletePayment(studioId: number, id: number) {
   const existing = await getPayment(studioId, id);
   if (!existing) throw new MoneyServiceError("Payment not found.", 404);
-  await db
-    .delete(payments)
-    .where(and(eq(payments.id, id), eq(payments.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(payments)
+      .where(and(eq(payments.id, id), eq(payments.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "payment.deleted",
+      module: "money",
+      entityType: "payment",
+      entityId: id,
+      entityLabel: `Payment ${existing.amount}`,
+      summary: `Deleted payment of ${existing.amount} (${existing.status})`,
+      changes: diffChanges(existing, null, PAYMENT_FIELDS),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -505,19 +1049,35 @@ export async function createExpense(
   },
 ) {
   if (input.jobId != null) await assertJobInStudio(studioId, input.jobId);
+  await assertOptionItemsInStudio(studioId, [input.categoryItemId]);
 
-  const result = await db.insert(expenses).values({
+  const values = {
     studioId,
     jobId: input.jobId ?? null,
     amount: input.amount,
     categoryItemId: input.categoryItemId ?? null,
-    taxBucket: input.taxBucket ?? "CLAIMABLE",
+    taxBucket: input.taxBucket ?? ("CLAIMABLE" as const),
     spentAt: parseDate(input.spentAt, true)!,
     receiptUrl: emptyToNull(input.receiptUrl),
     notes: emptyToNull(input.notes),
+  };
+  const expenseId = await db.transaction(async (tx) => {
+    const result = await tx.insert(expenses).values(values);
+    const newId = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "expense.created",
+      module: "money",
+      entityType: "expense",
+      entityId: newId,
+      entityLabel: `Expense ${values.amount}`,
+      summary: `Recorded expense of ${values.amount}${values.notes ? ` (${values.notes})` : ""}`,
+      changes: diffChanges(null, values, EXPENSE_FIELDS),
+    });
+    return newId;
   });
 
-  const created = await getExpense(studioId, result[0].insertId);
+  const created = await getExpense(studioId, expenseId);
   if (!created) throw new MoneyServiceError("Failed to create expense.", 500);
   return created;
 }
@@ -538,6 +1098,7 @@ export async function updateExpense(
   const existing = await getExpense(studioId, id);
   if (!existing) throw new MoneyServiceError("Expense not found.", 404);
   if (input.jobId != null) await assertJobInStudio(studioId, input.jobId);
+  await assertOptionItemsInStudio(studioId, [input.categoryItemId]);
 
   const updates: Partial<typeof expenses.$inferInsert> = {};
   if (input.jobId !== undefined) updates.jobId = input.jobId;
@@ -555,10 +1116,25 @@ export async function updateExpense(
     throw new MoneyServiceError("At least one field is required to update.", 400);
   }
 
-  await db
-    .update(expenses)
-    .set(updates)
-    .where(and(eq(expenses.id, id), eq(expenses.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(expenses)
+      .set(updates)
+      .where(and(eq(expenses.id, id), eq(expenses.studioId, studioId)));
+    const changes = diffChanges(existing, { ...existing, ...updates }, EXPENSE_FIELDS);
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "expense.updated",
+        module: "money",
+        entityType: "expense",
+        entityId: id,
+        entityLabel: `Expense ${existing.amount}`,
+        summary: `Updated expense of ${existing.amount}`,
+        changes,
+      });
+    }
+  });
 
   const updated = await getExpense(studioId, id);
   if (!updated) throw new MoneyServiceError("Expense not found.", 404);
@@ -568,9 +1144,21 @@ export async function updateExpense(
 export async function deleteExpense(studioId: number, id: number) {
   const existing = await getExpense(studioId, id);
   if (!existing) throw new MoneyServiceError("Expense not found.", 404);
-  await db
-    .delete(expenses)
-    .where(and(eq(expenses.id, id), eq(expenses.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(expenses)
+      .where(and(eq(expenses.id, id), eq(expenses.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "expense.deleted",
+      module: "money",
+      entityType: "expense",
+      entityId: id,
+      entityLabel: `Expense ${existing.amount}`,
+      summary: `Deleted expense of ${existing.amount}`,
+      changes: diffChanges(existing, null, EXPENSE_FIELDS),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -588,16 +1176,31 @@ export async function createDrawing(
   studioId: number,
   input: { amount: string; drawnAt: string; notes?: string | null },
 ) {
-  const result = await db.insert(ownerDrawings).values({
+  const values = {
     studioId,
     amount: input.amount,
     drawnAt: parseDate(input.drawnAt, true)!,
     notes: emptyToNull(input.notes),
+  };
+  const drawingId = await db.transaction(async (tx) => {
+    const result = await tx.insert(ownerDrawings).values(values);
+    const newId = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "drawing.created",
+      module: "money",
+      entityType: "owner_drawing",
+      entityId: newId,
+      entityLabel: `Drawing ${values.amount}`,
+      summary: `Recorded owner drawing of ${values.amount}`,
+      changes: diffChanges(null, values, ["amount", "drawnAt", "notes"]),
+    });
+    return newId;
   });
   const rows = await db
     .select()
     .from(ownerDrawings)
-    .where(eq(ownerDrawings.id, result[0].insertId))
+    .where(eq(ownerDrawings.id, drawingId))
     .limit(1);
   return rows[0]!;
 }
@@ -608,10 +1211,23 @@ export async function deleteDrawing(studioId: number, id: number) {
     .from(ownerDrawings)
     .where(and(eq(ownerDrawings.id, id), eq(ownerDrawings.studioId, studioId)))
     .limit(1);
-  if (!rows[0]) throw new MoneyServiceError("Drawing not found.", 404);
-  await db
-    .delete(ownerDrawings)
-    .where(and(eq(ownerDrawings.id, id), eq(ownerDrawings.studioId, studioId)));
+  const drawing = rows[0];
+  if (!drawing) throw new MoneyServiceError("Drawing not found.", 404);
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(ownerDrawings)
+      .where(and(eq(ownerDrawings.id, id), eq(ownerDrawings.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "drawing.deleted",
+      module: "money",
+      entityType: "owner_drawing",
+      entityId: id,
+      entityLabel: `Drawing ${drawing.amount}`,
+      summary: `Deleted owner drawing of ${drawing.amount}`,
+      changes: diffChanges(drawing, null, ["amount", "drawnAt", "notes"]),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -635,18 +1251,42 @@ export async function createOtherIncome(
     notes?: string | null;
   },
 ) {
-  const result = await db.insert(otherIncome).values({
+  const receivedAt = parseDate(input.receivedAt, true)!;
+  assertNotFutureDay(receivedAt, "Income can't be dated in the future.");
+  await assertOptionItemsInStudio(studioId, [input.categoryItemId]);
+  const values = {
     studioId,
     amount: input.amount,
     categoryItemId: input.categoryItemId ?? null,
     countsTowardProfit: input.countsTowardProfit ?? true,
-    receivedAt: parseDate(input.receivedAt, true)!,
+    receivedAt,
     notes: emptyToNull(input.notes),
+  };
+  const incomeId = await db.transaction(async (tx) => {
+    const result = await tx.insert(otherIncome).values(values);
+    const newId = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "other_income.created",
+      module: "money",
+      entityType: "other_income",
+      entityId: newId,
+      entityLabel: `Other income ${values.amount}`,
+      summary: `Recorded other income of ${values.amount}`,
+      changes: diffChanges(null, values, [
+        "amount",
+        "categoryItemId",
+        "countsTowardProfit",
+        "receivedAt",
+        "notes",
+      ]),
+    });
+    return newId;
   });
   const rows = await db
     .select()
     .from(otherIncome)
-    .where(eq(otherIncome.id, result[0].insertId))
+    .where(eq(otherIncome.id, incomeId))
     .limit(1);
   return rows[0]!;
 }
@@ -657,10 +1297,29 @@ export async function deleteOtherIncome(studioId: number, id: number) {
     .from(otherIncome)
     .where(and(eq(otherIncome.id, id), eq(otherIncome.studioId, studioId)))
     .limit(1);
-  if (!rows[0]) throw new MoneyServiceError("Other income not found.", 404);
-  await db
-    .delete(otherIncome)
-    .where(and(eq(otherIncome.id, id), eq(otherIncome.studioId, studioId)));
+  const income = rows[0];
+  if (!income) throw new MoneyServiceError("Other income not found.", 404);
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(otherIncome)
+      .where(and(eq(otherIncome.id, id), eq(otherIncome.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "other_income.deleted",
+      module: "money",
+      entityType: "other_income",
+      entityId: id,
+      entityLabel: `Other income ${income.amount}`,
+      summary: `Deleted other income of ${income.amount}`,
+      changes: diffChanges(income, null, [
+        "amount",
+        "categoryItemId",
+        "countsTowardProfit",
+        "receivedAt",
+        "notes",
+      ]),
+    });
+  });
   return { id, deleted: true as const };
 }
 
@@ -701,6 +1360,7 @@ export async function buildTaxExportCsv(studioId: number, year: number) {
         and(
           eq(payments.studioId, studioId),
           eq(payments.status, "PAID"),
+          paymentNotOnVoidInvoice,
           gte(payments.paidAt, start),
           lt(payments.paidAt, end),
         ),
@@ -870,9 +1530,9 @@ async function resolveCrewPayoutCategoryId(studioId: number, tx: Tx) {
         isNull(optionItems.retiredAt),
       ),
     );
-  const match = rows.find((row) =>
-    /crew\s*payout/i.test(row.label),
-  );
+  const match =
+    rows.find((row) => /crew\s*payout/i.test(row.label)) ??
+    rows.find((row) => /freelancer|subcontract/i.test(row.label));
   return match?.id ?? null;
 }
 
@@ -1001,6 +1661,17 @@ export async function markCrewPayoutPaid(
       .update(sessionCrew)
       .set({ paidAt, expenseId })
       .where(eq(sessionCrew.id, sessionCrewId));
+
+    await recordAudit(tx, {
+      studioId,
+      action: "crew_payout.paid",
+      module: "money",
+      entityType: "session_crew",
+      entityId: sessionCrewId,
+      entityLabel: personName,
+      summary: `Marked crew payout of ${amount.toFixed(2)} to ${personName} as paid (${row.clientName})`,
+      metadata: { jobId: row.jobId, expenseId },
+    });
 
     return {
       sessionCrewId,

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
+import { studioOwnerCredentials } from "./test-support/studio-owner.js";
 
 const sendMail = vi.fn(async () => ({
   messageId: "test-message-id",
@@ -18,8 +19,7 @@ vi.mock("./lib/mailer.js", async (importOriginal) => {
 const { default: app } = await import("./app.js");
 
 describe("Quote / invoice email send", () => {
-  const email = process.env.SYSTEM_ADMIN_EMAIL?.trim().toLowerCase();
-  const password = process.env.SYSTEM_ADMIN_PASSWORD;
+  const { email, password } = studioOwnerCredentials();
 
   beforeEach(() => {
     sendMail.mockClear();

@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, notInArray } from "drizzle-orm";
 import { db } from "../db/database.js";
 import { clients } from "../db/schema/clients.js";
 import { studios } from "../db/schema/studios.js";
@@ -7,6 +7,7 @@ import {
   QuotationServiceError,
   loadQuotationNested,
 } from "./quotation.service.js";
+import { recordAudit } from "../audit/audit.service.js";
 
 type SessionPatch = {
   id?: number;
@@ -162,16 +163,53 @@ export async function acceptPublicQuotation(
     if (patch.startsAt !== undefined) updates.startsAt = parseDate(patch.startsAt);
     if (patch.endsAt !== undefined) updates.endsAt = parseDate(patch.endsAt);
 
+    const startsAt =
+      updates.startsAt !== undefined ? updates.startsAt : target.startsAt;
+    const endsAt = updates.endsAt !== undefined ? updates.endsAt : target.endsAt;
+    if (startsAt && endsAt && endsAt.getTime() < startsAt.getTime()) {
+      throw new QuotationServiceError(
+        "A session cannot end before it starts.",
+        400,
+      );
+    }
+
     return { id: target.id, updates };
   });
 
   const acceptedAt = new Date();
 
-  await db.transaction(async (tx) => {
-    await tx
+  // Two clicks (or two tabs) at once: only the first accept may win, and the
+  // status is re-checked inside the update so a quote marked LOST meanwhile
+  // is not revived.
+  const won = await db.transaction(async (tx) => {
+    const [result] = await tx
       .update(quotations)
       .set({ status: "ACCEPTED", acceptedVia: "PUBLIC", acceptedAt })
-      .where(eq(quotations.id, quote.id));
+      .where(
+        and(
+          eq(quotations.id, quote.id),
+          notInArray(quotations.status, ["ACCEPTED", "LOST"]),
+        ),
+      );
+    if (result.affectedRows === 0) return false;
+
+    const changedSessions = targets.filter(
+      (target) => Object.keys(target.updates).length > 0,
+    ).length;
+    await recordAudit(tx, {
+      studioId: quote.studioId,
+      actorType: "CLIENT",
+      actorUserId: null,
+      actorLabel: `${row.clientName} (client, booking link)`,
+      action: "quotation.accepted",
+      module: "quotations",
+      entityType: "quotation",
+      entityId: quote.id,
+      entityLabel: quote.number,
+      summary: `${row.clientName} accepted quotation ${quote.number} online${changedSessions ? ` and updated ${changedSessions} session(s)` : ""}`,
+      changes: { status: { from: quote.status, to: "ACCEPTED" } },
+      metadata: { agreementAccepted: true, changedSessions },
+    });
 
     for (const target of targets) {
       if (Object.keys(target.updates).length === 0) continue;
@@ -185,7 +223,20 @@ export async function acceptPublicQuotation(
           ),
         );
     }
+    return true;
   });
+
+  if (!won) {
+    const latest = await loadQuotationByToken(token);
+    if (latest.quotation.status !== "ACCEPTED") {
+      throw new QuotationServiceError(
+        "This quotation is no longer available.",
+        409,
+      );
+    }
+    const payload = await buildPublicPayload(latest);
+    return { alreadyAccepted: true as const, ...payload };
+  }
 
   const refreshed = await loadQuotationByToken(token);
   const payload = await buildPublicPayload(refreshed);

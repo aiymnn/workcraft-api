@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, asc, eq, inArray, isNull, or, gt } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, or, gt } from "drizzle-orm";
 import { db } from "../db/database.js";
 import { studios } from "../db/schema/studios.js";
 import { clients } from "../db/schema/clients.js";
@@ -157,6 +157,8 @@ export async function getPublicPortal(token: string) {
         and(
           eq(invoices.jobId, jobRow.job.id),
           eq(invoices.studioId, portal.studioId),
+          // A cancelled invoice is not owed; the client must not see it as unpaid.
+          ne(invoices.status, "VOID"),
         ),
       )
       .orderBy(asc(invoices.id)),
@@ -202,11 +204,11 @@ export async function getPublicPortal(token: string) {
       // Pay online CTA only when studio opted in AND CHIP env is configured.
       chipEnabled: Boolean(studio.chipEnabled) && isChipConfigured(),
     },
+    // Job notes are staff-only; the portal never sends them.
     job: {
       id: jobRow.job.id,
       number: jobRow.job.number,
       status: jobRow.job.status,
-      notes: jobRow.job.notes,
     },
     client: {
       id: jobRow.clientId,
@@ -220,7 +222,14 @@ export async function getPublicPortal(token: string) {
       ...invoice,
       milestones: (milestonesByInvoice.get(invoice.id) ?? []).map((m) => ({
         ...m,
-        payments: paymentsByMilestone.get(m.id) ?? [],
+        // Only what the client needs: no staff notes, method or bank ids.
+        payments: (paymentsByMilestone.get(m.id) ?? []).map((p) => ({
+          id: p.id,
+          milestoneId: p.milestoneId,
+          amount: p.amount,
+          status: p.status,
+          paidAt: p.paidAt,
+        })),
       })),
     })),
   };

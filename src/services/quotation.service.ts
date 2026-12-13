@@ -31,6 +31,7 @@ import {
   type MilestoneInput,
 } from "./money.service.js";
 import { createJobActivity } from "./job-activity.service.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
 
 export class QuotationServiceError extends Error {
   constructor(
@@ -121,12 +122,16 @@ function formatQuoteNumber(seq: number, at = new Date()): string {
 
 async function assertClientInStudio(studioId: number, clientId: number) {
   const rows = await db
-    .select({ id: clients.id })
+    .select({ id: clients.id, retiredAt: clients.retiredAt })
     .from(clients)
     .where(and(eq(clients.id, clientId), eq(clients.studioId, studioId)))
     .limit(1);
   if (!rows[0]) {
     throw new QuotationServiceError("Client not found in this studio.", 400);
+  }
+  // Archived clients are hidden from every picker; new work can't land on them.
+  if (rows[0].retiredAt) {
+    throw new QuotationServiceError("This client was archived. Pick an active client.", 400);
   }
 }
 
@@ -498,6 +503,41 @@ export async function listQuotations(params: {
   };
 }
 
+type QuotationSnapshot = NonNullable<Awaited<ReturnType<typeof getQuotation>>>;
+
+/** Fields shown in the audit trail; nested lists are summarised as counts. */
+function quotationAuditFields(quote: QuotationSnapshot) {
+  return {
+    clientId: quote.clientId,
+    jobId: quote.jobId,
+    status: quote.status,
+    currency: quote.currency,
+    intro: quote.intro,
+    notes: quote.notes,
+    leadSourceItemId: quote.leadSourceItemId,
+    totalAmount: quote.totalAmount,
+    lineItemCount: quote.lineItems.length,
+    sessionCount: quote.sessions.length,
+    paymentRowCount: quote.paymentRows.length,
+    contractCount: quote.contracts.length,
+  };
+}
+
+const QUOTATION_AUDIT_FIELDS = [
+  "clientId",
+  "jobId",
+  "status",
+  "currency",
+  "intro",
+  "notes",
+  "leadSourceItemId",
+  "totalAmount",
+  "lineItemCount",
+  "sessionCount",
+  "paymentRowCount",
+  "contractCount",
+] as const;
+
 export async function getQuotation(studioId: number, id: number) {
   const rows = await db
     .select({
@@ -592,6 +632,22 @@ export async function createQuotation(
       },
       tx,
     );
+
+    await recordAudit(tx, {
+      studioId,
+      action: "quotation.created",
+      module: "quotations",
+      entityType: "quotation",
+      entityId: id,
+      entityLabel: allocated.number,
+      summary: `Created quotation ${allocated.number} (total ${totalAmount})`,
+      metadata: {
+        clientId: input.clientId,
+        status: input.status ?? "DRAFT",
+        lineItemCount: lineItems.length,
+        sessionCount: input.sessions?.length ?? 0,
+      },
+    });
     return id;
   });
 
@@ -624,11 +680,27 @@ export async function updateQuotation(
     throw new QuotationServiceError("Quotation not found.", 404);
   }
 
-  if (input.clientId !== undefined) {
+  if (input.clientId !== undefined && input.clientId !== existing.clientId) {
     await assertClientInStudio(studioId, input.clientId);
   }
   if (input.jobId != null) {
     await assertJobInStudio(studioId, input.jobId);
+  }
+
+  // A converted quote is the booking record of its job: its status and client
+  // must stay in step with the job (the UI hides these; the API enforces it).
+  const statusChanging =
+    input.status !== undefined && input.status !== existing.status;
+  const clientChanging =
+    input.clientId !== undefined && input.clientId !== existing.clientId;
+  if (statusChanging || clientChanging) {
+    const convertedJobId = await findJobIdForQuotation(studioId, id);
+    if (convertedJobId != null) {
+      throw new QuotationServiceError(
+        "This quotation was converted to a job, so its status and client can't change. Update the job instead.",
+        409,
+      );
+    }
   }
 
   const hasNested =
@@ -641,6 +713,14 @@ export async function updateQuotation(
   if (input.clientId !== undefined) headerUpdates.clientId = input.clientId;
   if (input.jobId !== undefined) headerUpdates.jobId = input.jobId;
   if (input.status !== undefined) headerUpdates.status = input.status;
+  // Keep "accepted when / by whom" true to the status.
+  if (statusChanging && input.status === "ACCEPTED") {
+    headerUpdates.acceptedVia = "STAFF";
+    headerUpdates.acceptedAt = new Date();
+  } else if (statusChanging && existing.status === "ACCEPTED") {
+    headerUpdates.acceptedVia = null;
+    headerUpdates.acceptedAt = null;
+  }
   if (input.currency !== undefined) headerUpdates.currency = input.currency;
   if (input.intro !== undefined) headerUpdates.intro = emptyToNull(input.intro);
   if (input.notes !== undefined) headerUpdates.notes = emptyToNull(input.notes);
@@ -687,12 +767,40 @@ export async function updateQuotation(
         tx,
       );
     }
+
+    const before = quotationAuditFields(existing);
+    const after = {
+      ...before,
+      ...headerUpdates,
+      ...(input.lineItems !== undefined ? { lineItemCount: input.lineItems.length } : {}),
+      ...(input.sessions !== undefined ? { sessionCount: input.sessions.length } : {}),
+      ...(input.paymentRows !== undefined
+        ? { paymentRowCount: input.paymentRows.length }
+        : {}),
+      ...(input.contracts !== undefined ? { contractCount: input.contracts.length } : {}),
+    };
+    const changes = diffChanges(before, after, QUOTATION_AUDIT_FIELDS);
+    if (changes || hasNested) {
+      await recordAudit(tx, {
+        studioId,
+        action: "quotation.updated",
+        module: "quotations",
+        entityType: "quotation",
+        entityId: id,
+        entityLabel: existing.number,
+        summary: changes?.status
+          ? `Changed quotation ${existing.number} status to ${String(changes.status.to)}`
+          : `Updated quotation ${existing.number}`,
+        changes,
+      });
+    }
   });
 
   const updated = await getQuotation(studioId, id);
   if (!updated) {
     throw new QuotationServiceError("Quotation not found.", 404);
   }
+
   return updated;
 }
 
@@ -719,9 +827,21 @@ export async function deleteQuotation(studioId: number, id: number) {
     );
   }
 
-  await db
-    .delete(quotations)
-    .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(quotations)
+      .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
+    await recordAudit(tx, {
+      studioId,
+      action: "quotation.deleted",
+      module: "quotations",
+      entityType: "quotation",
+      entityId: id,
+      entityLabel: existing.number,
+      summary: `Deleted quotation ${existing.number}`,
+      changes: diffChanges(quotationAuditFields(existing), null, QUOTATION_AUDIT_FIELDS),
+    });
+  });
 
   return { id, deleted: true as const };
 }
@@ -760,11 +880,26 @@ export async function issueQuotationBookingLink(
 
   let token = quote.publicToken;
   if (!token || options.rotate === true) {
+    const rotated = Boolean(token);
     token = randomBytes(24).toString("base64url");
-    await db
-      .update(quotations)
-      .set({ publicToken: token })
-      .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
+    await db.transaction(async (tx) => {
+      await tx
+        .update(quotations)
+        .set({ publicToken: token })
+        .where(and(eq(quotations.id, id), eq(quotations.studioId, studioId)));
+      await recordAudit(tx, {
+        studioId,
+        action: "quotation.booking_link_issued",
+        module: "quotations",
+        entityType: "quotation",
+        entityId: id,
+        entityLabel: quote.number,
+        summary: rotated
+          ? `Replaced the booking link for ${quote.number} (old link stops working)`
+          : `Created a booking link for ${quote.number}`,
+        metadata: { rotated },
+      });
+    });
   }
 
   return {
@@ -785,15 +920,17 @@ type SessionOverrideInput = {
 
 /** Quotes often carry undated sessions; a job session needs a real start. */
 function defaultSessionStart(at = new Date()) {
+  // 09:00 studio time (Malaysia, UTC+8). The server runs in UTC, so using
+  // local setHours() would show up as 17:00 in the studio.
   const start = new Date(at);
-  start.setDate(start.getDate() + 7);
-  start.setHours(9, 0, 0, 0);
+  start.setUTCDate(start.getUTCDate() + 7);
+  start.setUTCHours(1, 0, 0, 0);
   return start;
 }
 
 function defaultSessionEnd(start: Date) {
   const end = new Date(start);
-  end.setHours(17, 0, 0, 0);
+  end.setUTCHours(9, 0, 0, 0); // 17:00 studio time
   return end;
 }
 
@@ -828,6 +965,7 @@ function planJobSessions(
       (usedDefaultStart ? defaultSessionEnd(startsAt) : null);
 
     return {
+      usedDefaultStart,
       ceremonyTypeItemId: session?.ceremonyTypeItemId ?? null,
       label:
         override?.label !== undefined
@@ -883,11 +1021,14 @@ function dueDateForPaymentRow(
     dueAnchor: "TODAY" | "BEFORE_SHOOT" | "AFTER_SHOOT";
   },
   shootStart: Date | null,
+  shootIsPlaceholder = false,
 ): Date {
   const n = row.dueN ?? 0;
   if (row.dueAnchor === "BEFORE_SHOOT") {
     const base = shootStart ?? new Date();
-    return addDueUnits(base, n, row.dueUnit, -1);
+    const due = addDueUnits(base, n, row.dueUnit, -1);
+    const now = new Date();
+    return shootIsPlaceholder && due < now ? now : due;
   }
   if (row.dueAnchor === "AFTER_SHOOT") {
     const base = shootStart ?? new Date();
@@ -909,6 +1050,8 @@ export function buildInvoiceMilestonesFromQuote(input: {
   }>;
   totalAmount: string | number | null | undefined;
   shootStart: Date | null;
+  /** True when shootStart is only the default placeholder, not a real date. */
+  shootIsPlaceholder?: boolean;
 }): MilestoneInput[] {
   const total = Math.round(moneyToNumber(String(input.totalAmount ?? 0)) * 100) / 100;
   const rows = [...input.paymentRows].sort(
@@ -948,7 +1091,11 @@ export function buildInvoiceMilestonesFromQuote(input: {
   return rows.map((row, index) => ({
     label: row.label.trim() || `Payment ${index + 1}`,
     amount: amounts[index]!.toFixed(2),
-    dueDate: dueDateForPaymentRow(row, input.shootStart).toISOString(),
+    dueDate: dueDateForPaymentRow(
+      row,
+      input.shootStart,
+      input.shootIsPlaceholder ?? false,
+    ).toISOString(),
     sortOrder: row.sortOrder ?? index,
   }));
 }
@@ -1019,10 +1166,17 @@ export async function convertQuotationToJob(
       .filter((value): value is Date => value instanceof Date)
       .sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
 
+  // Placeholder session dates must not make "before first event" milestones
+  // overdue the moment the quote converts.
+  const shootIsPlaceholder =
+    plannedSessions.length > 0 &&
+    plannedSessions.every((session) => session.usedDefaultStart);
+
   const milestones = buildInvoiceMilestonesFromQuote({
     paymentRows: quote.paymentRows,
     totalAmount: quote.totalAmount,
     shootStart,
+    shootIsPlaceholder,
   });
 
   let jobId: number;
@@ -1087,6 +1241,25 @@ export async function convertQuotationToJob(
           );
       }
 
+      await recordAudit(tx, {
+        studioId,
+        action: "quotation.converted",
+        module: "quotations",
+        entityType: "quotation",
+        entityId: id,
+        entityLabel: quote.number,
+        summary: `Converted quotation ${quote.number} into job ${formatJobNumber(newJobId)} with a draft invoice`,
+        changes:
+          quote.status !== "ACCEPTED"
+            ? { status: { from: quote.status, to: "ACCEPTED" } }
+            : null,
+        metadata: {
+          jobId: newJobId,
+          sessionCount: plannedSessions.length,
+          contractCount: quote.contracts.length,
+        },
+      });
+
       return newJobId;
     });
   } catch (error) {
@@ -1112,5 +1285,6 @@ export async function convertQuotationToJob(
     // Activity is best-effort; convert already succeeded.
   }
 
-  return loadConvertResult(studioId, jobId, id, true);
+  const result = await loadConvertResult(studioId, jobId, id, true);
+  return { ...result, placeholderSessionDates: shootIsPlaceholder };
 }

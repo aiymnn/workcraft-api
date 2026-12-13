@@ -62,9 +62,11 @@ router.delete(
   requirePermission("jobs.update"),
   deleteJobSessionController,
 );
+/** Marking a payout paid records an expense, so it needs Money access too. */
 router.post(
   "/:id/crew/:sessionCrewId/pay",
   requirePermission("jobs.update"),
+  requirePermission("money.create"),
   markJobCrewPaidController,
 );
 router.patch(

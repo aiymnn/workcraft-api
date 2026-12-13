@@ -5,8 +5,9 @@ export type StudioAccess = "OWNER" | "ADMIN" | "MEMBER";
 
 export interface AuthTokenPayload {
   userId: number;
-  studioId: number;
-  access: StudioAccess;
+  /** Absent on platform-admin tokens (System Admin without a studio). */
+  studioId?: number;
+  access?: StudioAccess;
   /** Session id claim; present on tokens issued with a `user_sessions` row. */
   sid?: string;
 }
@@ -21,8 +22,8 @@ export function signAccessToken(payload: AuthTokenPayload): string {
   return jwt.sign(
     {
       userId: payload.userId,
-      studioId: payload.studioId,
-      access: payload.access,
+      ...(payload.studioId !== undefined ? { studioId: payload.studioId } : {}),
+      ...(payload.access !== undefined ? { access: payload.access } : {}),
       ...(payload.sid !== undefined ? { sid: payload.sid } : {}),
     },
     env.JWT_SECRET,
@@ -30,20 +31,37 @@ export function signAccessToken(payload: AuthTokenPayload): string {
   );
 }
 
+/** Every token here is HMAC-signed with JWT_SECRET; never accept another algorithm. */
+const VERIFY_OPTIONS: jwt.VerifyOptions = { algorithms: ["HS256"] };
+
 export function verifyAccessToken(token: string): AuthTokenPayload {
-  const payload = jwt.verify(token, env.JWT_SECRET);
+  const payload = jwt.verify(token, env.JWT_SECRET, VERIFY_OPTIONS);
 
   if (
     typeof payload !== "object" ||
     payload === null ||
     !("userId" in payload) ||
-    typeof payload.userId !== "number" ||
-    !("studioId" in payload) ||
-    typeof payload.studioId !== "number" ||
-    !("access" in payload) ||
-    (payload.access !== "OWNER" &&
-      payload.access !== "ADMIN" &&
-      payload.access !== "MEMBER")
+    typeof payload.userId !== "number"
+  ) {
+    throw new Error("Invalid authentication token.");
+  }
+
+  // Single-purpose tokens (2FA step, OAuth state) share the secret but must
+  // never work as a sign-in token — otherwise a password alone skips 2FA.
+  if ("purpose" in payload) {
+    throw new Error("Invalid authentication token.");
+  }
+
+  // Studio claims are all-or-nothing: platform-admin tokens carry neither.
+  const hasStudio = "studioId" in payload || "access" in payload;
+  if (
+    hasStudio &&
+    (!("studioId" in payload) ||
+      typeof payload.studioId !== "number" ||
+      !("access" in payload) ||
+      (payload.access !== "OWNER" &&
+        payload.access !== "ADMIN" &&
+        payload.access !== "MEMBER"))
   ) {
     throw new Error("Invalid authentication token.");
   }
@@ -53,8 +71,12 @@ export function verifyAccessToken(token: string): AuthTokenPayload {
 
   return {
     userId: payload.userId,
-    studioId: payload.studioId,
-    access: payload.access,
+    ...(hasStudio
+      ? {
+          studioId: payload.studioId as number,
+          access: payload.access as StudioAccess,
+        }
+      : {}),
     ...(sid !== undefined ? { sid } : {}),
   };
 }
@@ -84,7 +106,7 @@ export function signTwoFactorToken(userId: number): string {
 }
 
 export function verifyTwoFactorToken(token: string): { userId: number } {
-  const payload = jwt.verify(token, env.JWT_SECRET);
+  const payload = jwt.verify(token, env.JWT_SECRET, VERIFY_OPTIONS);
 
   if (
     typeof payload !== "object" ||
@@ -116,7 +138,7 @@ export function verifyOauthStateToken(token: string): {
   userId: number;
   purpose: "calendar" | "drive";
 } {
-  const payload = jwt.verify(token, env.JWT_SECRET);
+  const payload = jwt.verify(token, env.JWT_SECRET, VERIFY_OPTIONS);
 
   if (
     typeof payload !== "object" ||

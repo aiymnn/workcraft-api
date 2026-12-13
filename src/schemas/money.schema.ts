@@ -32,6 +32,8 @@ export const taxBuckets = [
 ] as const;
 
 export const milestoneSchema = z.object({
+  /** Existing milestone id when editing: keeps its payments attached. Omit for a new row. */
+  id: z.number().int().positive().optional(),
   label: z.string().trim().min(1).max(200),
   amount: moneySchema,
   dueDate: optionalDateTime,
@@ -55,7 +57,7 @@ export const updateInvoiceSchema = z.object({
 
 export const createPaymentSchema = z.object({
   jobId: z.number().int().positive().optional().nullable(),
-  milestoneId: z.number().int().positive().optional().nullable(),
+  milestoneId: z.number().int().positive(),
   amount: moneySchema,
   status: z.enum(paymentStatuses).optional(),
   paidAt: optionalDateTime,

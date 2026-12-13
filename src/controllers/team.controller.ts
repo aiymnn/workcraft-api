@@ -105,7 +105,7 @@ export async function updateMemberController(
     if (id === null) {
       return res.status(400).json({ status: "error", message: "Invalid member id." });
     }
-    const member = await updateTeamMember(studioId, id, req.body);
+    const member = await updateTeamMember(studioId, id, req.body, req.userId!);
     return res.status(200).json({ status: "success", data: { member } });
   } catch (error) {
     return handleTeamError(error, res, "Unable to update team member.");
@@ -123,7 +123,7 @@ export async function deleteMemberController(
     if (id === null) {
       return res.status(400).json({ status: "error", message: "Invalid member id." });
     }
-    const result = await removeTeamMember(studioId, id);
+    const result = await removeTeamMember(studioId, id, req.userId!);
     return res.status(200).json({ status: "success", data: result });
   } catch (error) {
     return handleTeamError(error, res, "Unable to remove team member.");

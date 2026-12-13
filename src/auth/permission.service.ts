@@ -31,3 +31,15 @@ export async function userHasPermission(
 
   return result.length > 0;
 }
+
+/** Every permission the user holds through their roles. */
+export async function getUserPermissionNames(userId: number): Promise<string[]> {
+  const rows = await db
+    .selectDistinct({ name: permissions.name })
+    .from(userRoles)
+    .innerJoin(rolePermissions, eq(userRoles.roleId, rolePermissions.roleId))
+    .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
+    .where(eq(userRoles.userId, userId));
+
+  return rows.map((row) => row.name).sort();
+}

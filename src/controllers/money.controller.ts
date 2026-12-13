@@ -1,3 +1,5 @@
+import { recordAudit } from "../audit/audit.service.js";
+import { db } from "../db/database.js";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../auth/auth.middleware.js";
 import {
@@ -22,6 +24,7 @@ import {
   listInvoices,
   listOtherIncome,
   listPayments,
+  listReceivables,
   markCrewPayoutPaid,
   updateExpense,
   updateInvoice,
@@ -511,6 +514,20 @@ export async function getTaxExportController(req: AuthenticatedRequest, res: Res
   }
 }
 
+export async function listReceivablesController(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    const studioId = requireStudioId(req, res);
+    if (studioId === null) return;
+    const data = await listReceivables(studioId);
+    return res.status(200).json({ status: "success", data });
+  } catch (error) {
+    return handleError(error, res, "Unable to list money to collect.");
+  }
+}
+
 export async function listCrewOwedController(
   req: AuthenticatedRequest,
   res: Response,
@@ -557,11 +574,23 @@ export async function uploadDriveReceiptController(
       });
     }
 
+    const filename = String(req.body.filename ?? "receipt");
     const uploaded = await uploadExpenseReceiptToDrive({
       userId: req.userId,
-      filename: String(req.body.filename ?? "receipt"),
+      filename,
       mimeType: String(req.body.mimeType ?? "application/octet-stream"),
       bytes,
+    });
+
+    await recordAudit(db, {
+      studioId,
+      action: "receipt.uploaded",
+      module: "money",
+      entityType: "drive_file",
+      ...(uploaded.fileId ? { entityId: uploaded.fileId } : {}),
+      entityLabel: filename.slice(0, 200),
+      summary: `Uploaded receipt ${filename.slice(0, 120)} to Google Drive`,
+      metadata: { sizeBytes: bytes.length },
     });
 
     return res.status(201).json({

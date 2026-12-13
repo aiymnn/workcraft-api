@@ -1,5 +1,7 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, like, ne, sql } from "drizzle-orm";
 import { db } from "../db/database.js";
+import { invoices } from "../db/schema/money.js";
+import { quotations } from "../db/schema/quotations.js";
 import {
   optionItems,
   optionLists,
@@ -13,6 +15,47 @@ import {
   catalogStartsBuiltIn,
   isOptionListKey,
 } from "./option-catalog.defaults.js";
+import { diffChanges, recordAudit } from "../audit/audit.service.js";
+
+/** Studio fields kept in the audit trail. The pay-to account number is masked. */
+const STUDIO_AUDIT_FIELDS = [
+  "name",
+  "bizType",
+  "ssm",
+  "tin",
+  "address",
+  "phone",
+  "email",
+  "logoUrl",
+  "payToBank",
+  "payToAccountName",
+  "payToAccountNo",
+  "portalMessage",
+  "currency",
+  "invoiceTemplateId",
+  "quoteIntro",
+  "quoteNotes",
+  "invoiceNotes",
+  "workingDays",
+  "capacityPerDay",
+  "quoteNextNumber",
+  "invoiceNextNumber",
+  "chipEnabled",
+  "paymentRemindersEnabled",
+] as const;
+
+function maskAccountNo(value: unknown) {
+  if (typeof value !== "string" || value.length === 0) return value ?? null;
+  return value.length <= 4 ? "****" : `****${value.slice(-4)}`;
+}
+
+function studioAuditView(row: Record<string, unknown>) {
+  return { ...row, payToAccountNo: maskAccountNo(row.payToAccountNo) };
+}
+
+function optionListLabel(key: string) {
+  return key.toLowerCase().replace(/[_-]+/g, " ");
+}
 
 export class SettingsServiceError extends Error {
   constructor(
@@ -43,11 +86,46 @@ export async function getStudioSettings(studioId: number) {
   return studio;
 }
 
+type SettingsTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Quote and invoice numbers are `QUO-<year>-<seq>` / `INV-<year>-<seq>`,
+ * taken from the studio's next-number counter. Moving the counter back to a
+ * sequence already used this year would hand out a duplicate number.
+ */
+async function assertNumberUnused(
+  tx: SettingsTx,
+  studioId: number,
+  prefix: "QUO" | "INV",
+  nextNumber: number,
+) {
+  const year = new Date().getFullYear();
+  const pattern = `${prefix}-${year}-%`;
+  const table = prefix === "QUO" ? quotations : invoices;
+  const rows = await tx
+    .select({
+      maxSeq: sql<
+        string | number | null
+      >`MAX(CAST(SUBSTRING_INDEX(${table.number}, '-', -1) AS UNSIGNED))`,
+    })
+    .from(table)
+    .where(and(eq(table.studioId, studioId), like(table.number, pattern)));
+  const maxSeq = Number(rows[0]?.maxSeq ?? 0);
+  if (nextNumber <= maxSeq) {
+    const used = `${prefix}-${year}-${String(maxSeq).padStart(4, "0")}`;
+    const kind = prefix === "QUO" ? "Quotation" : "Invoice";
+    throw new SettingsServiceError(
+      `${kind} number ${used} is already used. Start from ${maxSeq + 1} or higher.`,
+      409,
+    );
+  }
+}
+
 export async function updateStudioSettings(
   studioId: number,
   input: Record<string, unknown>,
 ) {
-  await getStudioSettings(studioId);
+  const before = await getStudioSettings(studioId);
 
   const updates: Partial<typeof studios.$inferInsert> = {};
 
@@ -58,7 +136,6 @@ export async function updateStudioSettings(
     "address",
     "phone",
     "email",
-    "logoUrl",
     "payToBank",
     "payToAccountName",
     "payToAccountNo",
@@ -129,7 +206,55 @@ export async function updateStudioSettings(
     );
   }
 
-  await db.update(studios).set(updates).where(eq(studios.id, studioId));
+  await db.transaction(async (tx) => {
+    if (
+      (updates.quoteNextNumber !== undefined &&
+        updates.quoteNextNumber !== before.quoteNextNumber) ||
+      (updates.invoiceNextNumber !== undefined &&
+        updates.invoiceNextNumber !== before.invoiceNextNumber)
+    ) {
+      // Same lock the quote/invoice number allocators take, so a document
+      // created meanwhile is counted.
+      await tx.execute(
+        sql`SELECT id FROM studios WHERE id = ${studioId} FOR UPDATE`,
+      );
+      if (
+        updates.quoteNextNumber !== undefined &&
+        updates.quoteNextNumber !== before.quoteNextNumber
+      ) {
+        await assertNumberUnused(tx, studioId, "QUO", updates.quoteNextNumber);
+      }
+      if (
+        updates.invoiceNextNumber !== undefined &&
+        updates.invoiceNextNumber !== before.invoiceNextNumber
+      ) {
+        await assertNumberUnused(
+          tx,
+          studioId,
+          "INV",
+          updates.invoiceNextNumber,
+        );
+      }
+    }
+    await tx.update(studios).set(updates).where(eq(studios.id, studioId));
+    const changes = diffChanges(
+      studioAuditView(before),
+      studioAuditView({ ...before, ...updates }),
+      STUDIO_AUDIT_FIELDS,
+    );
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "studio.settings_updated",
+        module: "settings",
+        entityType: "studio",
+        entityId: studioId,
+        entityLabel: (updates.name ?? before.name) as string,
+        summary: `Updated studio settings (${Object.keys(changes).join(", ")})`,
+        changes,
+      });
+    }
+  });
   return getStudioSettings(studioId);
 }
 
@@ -202,10 +327,22 @@ export async function seedOptionCatalog(studioId: number, key: OptionListKey) {
     OPTION_BUILT_IN_LABELS[key] ?? OPTION_DEFAULT_LABELS[key] ?? [];
 
   if (labels.length === 0) {
-    await db
-      .update(optionLists)
-      .set({ seeded: true })
-      .where(eq(optionLists.id, catalog.id));
+    await db.transaction(async (tx) => {
+      await tx
+        .update(optionLists)
+        .set({ seeded: true })
+        .where(eq(optionLists.id, catalog.id));
+      await recordAudit(tx, {
+        studioId,
+        action: "option_list.made_editable",
+        module: "settings",
+        entityType: "option_list",
+        entityId: catalog.id,
+        entityLabel: optionListLabel(key),
+        summary: `Made the ${optionListLabel(key)} list editable`,
+        metadata: { key, itemsAdded: 0 },
+      });
+    });
     return getOptionCatalog(studioId, key);
   }
 
@@ -235,6 +372,16 @@ export async function seedOptionCatalog(studioId: number, key: OptionListKey) {
         })),
       );
     }
+    await recordAudit(tx, {
+      studioId,
+      action: "option_list.made_editable",
+      module: "settings",
+      entityType: "option_list",
+      entityId: catalog.id,
+      entityLabel: optionListLabel(key),
+      summary: `Made the ${optionListLabel(key)} list editable (${toInsert.length} default items added)`,
+      metadata: { key, itemsAdded: toInsert.length },
+    });
   });
 
   return getOptionCatalog(studioId, key);
@@ -271,22 +418,37 @@ export async function addOptionItem(
       ? 0
       : Math.max(...catalog.items.map((i) => i.sortOrder)) + 1;
 
-  const result = await db.insert(optionItems).values({
-    listId: catalog.id,
-    label: trimmed,
-    sortOrder,
-  });
+  const itemId = await db.transaction(async (tx) => {
+    const result = await tx.insert(optionItems).values({
+      listId: catalog.id,
+      label: trimmed,
+      sortOrder,
+    });
 
-  if (!catalog.seeded) {
-    await db
-      .update(optionLists)
-      .set({ seeded: true })
-      .where(eq(optionLists.id, catalog.id));
-  }
+    if (!catalog.seeded) {
+      await tx
+        .update(optionLists)
+        .set({ seeded: true })
+        .where(eq(optionLists.id, catalog.id));
+    }
+
+    const id = result[0].insertId;
+    await recordAudit(tx, {
+      studioId,
+      action: "option_item.created",
+      module: "settings",
+      entityType: "option_item",
+      entityId: id,
+      entityLabel: trimmed,
+      summary: `Added "${trimmed}" to the ${optionListLabel(key)} list`,
+      metadata: { key, listId: catalog.id },
+    });
+    return id;
+  });
 
   return getOptionCatalog(studioId, key).then((c) => ({
     catalog: c,
-    itemId: result[0].insertId,
+    itemId,
   }));
 }
 
@@ -323,6 +485,24 @@ export async function updateOptionItem(
   if (input.label !== undefined) {
     const label = input.label.trim();
     if (!label) throw new SettingsServiceError("Label cannot be empty.", 400);
+    const clash = await db
+      .select({ id: optionItems.id })
+      .from(optionItems)
+      .where(
+        and(
+          eq(optionItems.listId, row.list.id),
+          ne(optionItems.id, itemId),
+          isNull(optionItems.retiredAt),
+          sql`LOWER(TRIM(${optionItems.label})) = ${label.toLowerCase()}`,
+        ),
+      )
+      .limit(1);
+    if (clash[0]) {
+      throw new SettingsServiceError(
+        `"${label}" is already in this list.`,
+        409,
+      );
+    }
     updates.label = label;
   }
   if (input.sortOrder !== undefined) updates.sortOrder = input.sortOrder;
@@ -336,10 +516,41 @@ export async function updateOptionItem(
     );
   }
 
-  await db
-    .update(optionItems)
-    .set(updates)
-    .where(eq(optionItems.id, itemId));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(optionItems)
+      .set(updates)
+      .where(eq(optionItems.id, itemId));
+    const label = updates.label ?? row.item.label;
+    const listLabel = optionListLabel(row.list.key);
+    const action =
+      input.retire === true
+        ? "option_item.retired"
+        : input.retire === false
+          ? "option_item.restored"
+          : "option_item.updated";
+    const summary =
+      action === "option_item.retired"
+        ? `Removed "${label}" from the ${listLabel} list`
+        : action === "option_item.restored"
+          ? `Restored "${label}" to the ${listLabel} list`
+          : `Edited "${label}" in the ${listLabel} list`;
+    await recordAudit(tx, {
+      studioId,
+      action,
+      module: "settings",
+      entityType: "option_item",
+      entityId: itemId,
+      entityLabel: label,
+      summary,
+      changes: diffChanges(row.item, { ...row.item, ...updates }, [
+        "label",
+        "sortOrder",
+        "retiredAt",
+      ]),
+      metadata: { key: row.list.key, listId: row.list.id },
+    });
+  });
 
   return getOptionCatalog(studioId, row.list.key);
 }
@@ -357,11 +568,35 @@ export async function replaceReminderRules(
   rules: { days: number; dir: "before" | "after" | "on"; enabled: boolean }[],
 ) {
   await getStudioSettings(studioId);
+  const previous = await listReminderRules(studioId);
+  const ruleView = (list: { days: number; dir: string; enabled: boolean }[]) =>
+    list.map((rule) => `${rule.dir === "on" ? "on due date" : `${rule.days}d ${rule.dir}`}${rule.enabled ? "" : " (off)"}`);
 
   await db.transaction(async (tx) => {
     await tx
       .delete(reminderRules)
       .where(eq(reminderRules.studioId, studioId));
+    const changes = diffChanges(
+      { rules: ruleView(previous) },
+      {
+        rules: ruleView(
+          rules.map((rule) => ({ ...rule, days: rule.dir === "on" ? 0 : rule.days })),
+        ),
+      },
+      ["rules"],
+    );
+    if (changes) {
+      await recordAudit(tx, {
+        studioId,
+        action: "reminder_rules.updated",
+        module: "settings",
+        entityType: "reminder_rules",
+        entityId: studioId,
+        entityLabel: "Payment reminders",
+        summary: `Updated payment reminder rules (${rules.length} rules)`,
+        changes,
+      });
+    }
 
     if (rules.length > 0) {
       await tx.insert(reminderRules).values(

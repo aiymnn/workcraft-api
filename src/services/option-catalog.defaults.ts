@@ -11,7 +11,6 @@ export const OPTION_BUILT_IN_LABELS: Partial<Record<OptionListKey, string[]>> = 
     "MEALS & LODGING (OUTSTATION)",
     "STAFF PAY, EPF & SOCSO",
     "SOFTWARE & SUBSCRIPTIONS",
-    "OWNER DRAWINGS",
     "PERSONAL & NON-DEDUCTIBLE",
     "OTHER",
   ],

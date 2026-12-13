@@ -2,13 +2,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import request from "supertest";
 import { Secret, TOTP } from "otpauth";
 import app from "./app.js";
+import { studioOwnerCredentials } from "./test-support/studio-owner.js";
 
 /**
  * Wave D covers login-scoped security, so these run against a throwaway studio
- * member instead of the seeded system admin whose email other suites log in with.
+ * member (created by the seeded studio Owner) instead of the Owner other suites log in with.
  */
-const adminEmail = process.env.SYSTEM_ADMIN_EMAIL?.trim().toLowerCase();
-const adminPassword = process.env.SYSTEM_ADMIN_PASSWORD;
+const { email: adminEmail, password: adminPassword } = studioOwnerCredentials();
 
 const memberPassword = "WaveDsecurity123!";
 const stamp = Date.now();
@@ -32,9 +32,6 @@ async function loginAs(email: string, password: string) {
 }
 
 beforeAll(async () => {
-  expect(adminEmail, "SYSTEM_ADMIN_EMAIL required").toBeTruthy();
-  expect(adminPassword, "SYSTEM_ADMIN_PASSWORD required").toBeTruthy();
-
   const adminLogin = await loginAs(adminEmail!, adminPassword!);
   expect(adminLogin.status).toBe(200);
   adminAuth = { Authorization: `Bearer ${adminLogin.body.data.accessToken}` };

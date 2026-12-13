@@ -200,7 +200,7 @@ export async function updateUserController(
       ...(status !== undefined ? { status: status as UserStatus } : {}),
       ...(password !== undefined ? { password } : {}),
       ...(roleIds !== undefined ? { roleIds: roleIds as number[] } : {}),
-    });
+    }, req.userId);
 
     return res.status(200).json({
       status: "success",

@@ -1,8 +1,9 @@
 import * as z from "zod";
+import { optionalPhoneSchema } from "./phone.schema.js";
 
 export const updateAccountProfileSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
-  phone: z.string().trim().max(32).optional().nullable(),
+  phone: optionalPhoneSchema,
   waUpdatesOptIn: z.boolean().optional(),
   myBillsRemindersEnabled: z.boolean().optional(),
   myBillsDaysBefore: z.number().int().min(0).max(365).optional(),
