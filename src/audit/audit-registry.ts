@@ -57,6 +57,7 @@ export const AUDIT_REGISTRY: Record<string, AuditRouteStatus> = {
   "DELETE /api/money/drawings/:id": { status: "audited", action: "drawing.deleted" },
   "POST /api/money/other-income": { status: "audited", action: "other_income.created" },
   "DELETE /api/money/other-income/:id": { status: "audited", action: "other_income.deleted" },
+  "PUT /api/platform/maintenance": { status: "audited", action: "system.maintenance_on" },
   "POST /api/platform/roles": { status: "audited", action: "role.created" },
   "PATCH /api/platform/roles/:id": { status: "audited", action: "role.updated" },
   "DELETE /api/platform/roles/:id": { status: "audited", action: "role.deleted" },

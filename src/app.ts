@@ -29,6 +29,7 @@ import pricingRoutes from "./routes/pricing.routes.js";
 import equipmentRoutes from "./routes/equipment.routes.js";
 import webhookRoutes from "./routes/webhook.routes.js";
 import { errorHandler } from "./errors/error-handler.js";
+import { maintenanceMiddleware } from "./middleware/maintenance.middleware.js";
 
 const app = express();
 
@@ -72,6 +73,9 @@ const openapiPath = path.join(process.cwd(), "docs", "openapi.yaml");
 const openapiDocument = YAML.parse(fs.readFileSync(openapiPath, "utf8"));
 
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(openapiDocument));
+
+// Maintenance mode: everyone but System Admins gets "Changing lenses" (503).
+app.use(maintenanceMiddleware);
 
 app.use("/api", healthRoutes);
 app.use("/api/db", dbRoutes);
